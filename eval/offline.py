@@ -157,7 +157,8 @@ async def compare(
                     )
                     response.raise_for_status()
                     tier = response.headers["x-certiroute-tier"]
-                    if mode == "auto" and response.headers["x-certiroute-reason"] != "calibrated":
+                    reason = response.headers["x-certiroute-reason"]
+                    if mode == "auto" and reason not in {"calibrated", "feature_collision"}:
                         raise ValueError("Replay did not use the calibrated path.")
                     body = response.json()
                     output = body["choices"][0]["message"]["content"]

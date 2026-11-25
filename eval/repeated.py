@@ -17,10 +17,11 @@ import yaml
 from pydantic import Field, model_validator
 
 from certiroute.calibration.artifact import DataProvenance, build_artifact, save_artifact
-from certiroute.calibration.crc import crc_lambda
+from certiroute.calibration.crc import certified_lambda
 from certiroute.config import ConfigModel, GatewayConfig, load_config
 from certiroute.provenance import content_hash
 from certiroute.router.features import extract_features
+from certiroute.router.policy import certification
 from certiroute.router.predictor import LearnedPredictor, save_weights
 from eval.fit_router import fit_router
 from eval.fixtures import read_fixture, read_pricing
@@ -53,6 +54,8 @@ class ScoredRow:
     q_strong: float
     cheap_cost: float
     strong_cost: float
+    feature_key: str = ""
+    prompt_key: str = ""
 
     @property
     def regret(self) -> float:
@@ -106,16 +109,39 @@ def evaluate_draw(
     for probability in study.random_probabilities:
         add("random-mix-expected", [probability] * len(test), probability=probability)
     regrets = [r.regret for r in calibration]
+    covered = _zero_regret_features(calibration)
     for policy, attribute in (("CertiRoute", "score"), ("random-score-CRC", "random_score")):
         for epsilon in epsilons:
-            threshold = crc_lambda([getattr(r, attribute) for r in calibration], regrets, epsilon)
-            add(
-                policy,
-                [float(getattr(r, attribute) > threshold) for r in test],
-                epsilon=epsilon,
-                threshold=threshold,
+            threshold = certified_lambda(
+                [getattr(r, attribute) for r in calibration], regrets, epsilon
             )
+            if policy == "CertiRoute":
+                probabilities = [
+                    float(
+                        certification(
+                            row.score, threshold, row.feature_key, row.prompt_key, covered
+                        )[0]
+                        == "cheap"
+                    )
+                    for row in test
+                ]
+            else:
+                probabilities = [float(getattr(r, attribute) > threshold) for r in test]
+            add(policy, probabilities, epsilon=epsilon, threshold=threshold)
     return results
+
+
+def _zero_regret_features(calibration: list[ScoredRow]) -> dict[str, list[str]]:
+    """Feature vectors whose calibrated prompts were all regret 0."""
+    grouped: dict[str, list[ScoredRow]] = defaultdict(list)
+    for row in calibration:
+        if row.feature_key:
+            grouped[row.feature_key].append(row)
+    return {
+        key: sorted({row.prompt_key for row in rows})
+        for key, rows in grouped.items()
+        if all(row.regret == 0 for row in rows)
+    }
 
 
 def mean_interval(
@@ -251,6 +277,8 @@ def run(
                 q_strong=row.q_strong,
                 cheap_cost=pricing.models[config.models.cheap.model].cost(row.cheap_usage),
                 strong_cost=pricing.models[config.models.strong.model].cost(row.strong_usage),
+                feature_key=content_hash(extract_features(row.request)),
+                prompt_key=content_hash(row.request["messages"]),
             )
         )
     write_json(out / "pool-scores.json", [asdict(row) for row in scored])
@@ -320,7 +348,15 @@ def run(
     for observation in observations:
         if observation["policy"] == "CertiRoute":
             threshold = expected_thresholds[str(observation["epsilon"])]
-            expected_tier = "cheap" if scores_by_id[observation["id"]] > threshold else "strong"
+            row = next(pool[i] for i in test_indices if pool[i].id == observation["id"])
+            features = extract_features(row.request)
+            expected_tier, _reason = certification(
+                scores_by_id[observation["id"]],
+                threshold,
+                content_hash(features),
+                content_hash(row.request["messages"]),
+                artifact.zero_regret_features,
+            )
             if observation["tier"] != expected_tier:
                 raise ValueError("Gateway and precomputed routing decisions disagree.")
     for actual in replay_summaries:

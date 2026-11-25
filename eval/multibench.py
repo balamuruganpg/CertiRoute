@@ -17,7 +17,7 @@ from certiroute.calibration.artifact import (
 from certiroute.config import GatewayConfig, load_config
 from certiroute.provenance import content_hash, overlaps, prompt_signature
 from certiroute.router.features import extract_features
-from certiroute.router.policy import route
+from certiroute.router.policy import certification, route
 from certiroute.router.predictor import LearnedPredictor, save_weights
 from certiroute.router.scope import with_generation_defaults
 from eval.benchmarks import BenchmarkRow, portfolio_metrics, read_benchmark
@@ -128,6 +128,8 @@ def run_task(name: str, data: Path, out: Path, repeats: int, seed: int) -> dict[
                 row.q_strong,
                 costs["cheap"],
                 costs["strong"],
+                content_hash(extract_features(row.request)),
+                content_hash(row.request["messages"]),
             )
         )
     study = StudyConfig(repeats=repeats, seed=seed)
@@ -174,8 +176,15 @@ def run_task(name: str, data: Path, out: Path, repeats: int, seed: int) -> dict[
                 artifact=artifact,
                 predictor=predictor,
             )
-            wanted = "cheap" if scores[i].score > artifact.threshold(epsilon) else "strong"
-            if decision.tier != wanted:
+            features = extract_features(with_generation_defaults(pool[i].request, config.scope))
+            wanted, reason = certification(
+                scores[i].score,
+                artifact.threshold(epsilon),
+                content_hash(features),
+                content_hash(pool[i].request["messages"]),
+                artifact.zero_regret_features,
+            )
+            if decision.tier != wanted or decision.reason != reason:
                 raise ValueError("Gateway and evaluation decisions differ")
     write_json(out / "config.json", config.model_dump(mode="json"))
     write_json(out / "pool-scores.json", [asdict(row) for row in scores])

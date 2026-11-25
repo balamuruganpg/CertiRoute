@@ -31,38 +31,67 @@ def _reject_nonfinite_token(text: str) -> float:
     raise JSONDecodeError("Non-finite number", text, 0)
 
 
+def _load_json(text: str | bytes) -> object:
+    return json.loads(
+        text,
+        parse_float=_reject_nonfinite_float,
+        parse_constant=_reject_nonfinite_token,
+    )
+
+
+def _message_text(choice: object) -> bool:
+    if not isinstance(choice, dict):
+        return False
+    message = choice.get("message")
+    return isinstance(message, dict) and isinstance(message.get("content"), str)
+
+
 def _is_completion(data: object) -> bool:
-    if not isinstance(data, dict):
+    """A non-stream completion is text content and not an error object beside it."""
+    if not isinstance(data, dict) or ("error" in data and data["error"] is not None):
         return False
     choices = data.get("choices")
     if not isinstance(choices, list) or not choices:
         return False
-    return all(
-        isinstance(choice, dict) and isinstance(choice.get("message"), dict) for choice in choices
-    )
+    return all(_message_text(choice) for choice in choices)
 
 
-def _payload_is_error(payload: object) -> bool:
-    if not isinstance(payload, dict) or "error" not in payload or payload["error"] is None:
+def _is_html(content_type: str | None) -> bool:
+    if not content_type:
+        return False
+    return content_type.split(";", 1)[0].strip().lower() == "text/html"
+
+
+def accepts_nonstream_completion(payload: object, content_type: str | None = None) -> bool:
+    """True for a text chat completion. HTML and non-text content are rejected."""
+    return not _is_html(content_type) and _is_completion(payload)
+
+
+def _is_stream_payload(payload: object) -> bool:
+    """One SSE JSON value: no error object, and a delta or a text message."""
+    if not isinstance(payload, dict) or ("error" in payload and payload["error"] is not None):
         return False
     choices = payload.get("choices")
-    if isinstance(choices, list) and any(
-        isinstance(item, dict) and ("message" in item or "delta" in item) for item in choices
-    ):
+    if not isinstance(choices, list) or not choices:
+        return False
+    for choice in choices:
+        if not isinstance(choice, dict):
+            return False
+        if isinstance(choice.get("delta"), dict):
+            continue
+        if _message_text(choice):
+            continue
         return False
     return True
 
 
-def _json_text_is_error(text: str) -> bool:
-    try:
-        payload = json.loads(text)
-    except JSONDecodeError:
-        return False
-    return _payload_is_error(payload)
+def _chunk_is_completion_start(chunk: bytes) -> bool:
+    """True when the first chunk is a complete chat stream start.
 
-
-def _chunk_is_upstream_error(chunk: bytes) -> bool:
-    """True when the first SSE bytes are a JSON error document or an error event."""
+    Anything else — a comment, a partial token, ``[DONE]``, an error event,
+    HTML, or bytes that are not UTF-8 — is a failure. The caller raises before
+    committing downstream bytes, including when a valid document is split.
+    """
     try:
         text = chunk.decode("utf-8")
     except UnicodeDecodeError:
@@ -70,24 +99,58 @@ def _chunk_is_upstream_error(chunk: bytes) -> bool:
     stripped = text.lstrip("\ufeff \t\r\n")
     if not stripped:
         return False
-    if stripped.startswith("{"):
-        return _json_text_is_error(stripped)
+    if stripped[0] in "{[":
+        try:
+            payload = _load_json(stripped)
+        except JSONDecodeError:
+            return False
+        return _is_stream_payload(payload)
+
     data_lines: list[str] = []
+    event_name = ""
+    saw_payload = False
+    open_event = False
+
+    def finish() -> bool:
+        nonlocal data_lines, event_name, saw_payload, open_event
+        open_event = False
+        if event_name.strip() == "error":
+            return False
+        payload_text = "\n".join(data_lines)
+        data_lines = []
+        event_name = ""
+        if payload_text in ("", "[DONE]"):
+            return True
+        try:
+            payload = _load_json(payload_text)
+        except JSONDecodeError:
+            return False
+        if not _is_stream_payload(payload):
+            return False
+        saw_payload = True
+        return True
+
     for line in stripped.splitlines():
-        if not line or line.startswith(":"):
+        if line == "":
+            if not finish():
+                return False
+            continue
+        open_event = True
+        if line.startswith(":"):
             continue
         field, separator, value = line.partition(":")
         if not separator:
             continue
         if value.startswith(" "):
             value = value[1:]
-        if field == "event" and value.strip() == "error":
-            return True
-        if field == "data":
+        if field == "event":
+            event_name = value
+        elif field == "data":
             data_lines.append(value)
-    if not data_lines:
+    # A chunk that ends mid-event has not shown a complete frame.
+    if open_event:
         return False
-    return _json_text_is_error("\n".join(data_lines))
+    return saw_payload
 
 
 class OpenAICompatProvider:
@@ -129,21 +192,17 @@ class OpenAICompatProvider:
                     first = await anext(iterator, None)
                     if first is None:
                         raise ProviderError("Upstream returned an empty stream.")
-                    if _chunk_is_upstream_error(first):
+                    if not _chunk_is_completion_start(first):
                         raise ProviderError("Upstream returned an invalid chat completion.")
                     return ProviderStream(
                         self._stream(response, iterator, first, deadline), response.aclose
                     )
                 await response.aread()
                 try:
-                    data = json.loads(
-                        response.content,
-                        parse_float=_reject_nonfinite_float,
-                        parse_constant=_reject_nonfinite_token,
-                    )
+                    data = _load_json(response.content)
                 except (JSONDecodeError, UnicodeDecodeError) as exc:
                     raise ProviderError("Upstream returned an invalid chat completion.") from exc
-                if not _is_completion(data):
+                if not accepts_nonstream_completion(data, response.headers.get("content-type")):
                     raise ProviderError("Upstream returned an invalid chat completion.")
                 await response.aclose()
                 return cast(dict[str, object], data)

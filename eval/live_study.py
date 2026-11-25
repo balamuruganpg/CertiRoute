@@ -34,7 +34,7 @@ from certiroute.provenance import content_hash, overlaps, prompt_signature
 from certiroute.router.predictor import save_weights
 from eval.fit_router import fit_router
 from eval.fixtures import last_integer
-from eval.live import Budget, MeteredTransport, summarize_calls
+from eval.live import Budget, MeteredTransport, charge_is_accounted, summarize_calls
 from eval.live_recovery import ResumeError, acquire_with_retry, load_checkpoint
 from eval.multibench import load_task
 from eval.offline import code_provenance, write_json
@@ -291,7 +291,7 @@ async def study(
             "output": output,
             "latency_ms": 1000 * (time.perf_counter() - start),
             "cost_usd": math.fsum(a["cost_usd"] for a in attempts),
-            "cost_known": all(a["cost_known"] for a in attempts),
+            "cost_known": all(charge_is_accounted(a) for a in attempts),
             "attempts": attempts,
         }
         measurements.append(observation)

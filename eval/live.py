@@ -7,11 +7,88 @@ import time
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import httpx
 
+from certiroute.providers.openai_compat import accepts_nonstream_completion
 from eval.repeated import quantile
+
+
+def _whole_tokens(value: object) -> int | None:
+    """Whole token counts, including JSON ``10.0``. Booleans and fractions stay unknown."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if isinstance(value, float) and (
+        not math.isfinite(value) or not value.is_integer() or abs(value) > 2**53
+    ):
+        return None
+    number = int(value)
+    return number if number >= 0 else None
+
+
+def _settle_token_usage(
+    usage: dict[str, Any], spec: dict[str, Any]
+) -> tuple[float, str, dict[str, Any]] | None:
+    """Price whole-number usage. A null cache count is the details-free upper bound."""
+    prompt = _whole_tokens(usage.get("prompt_tokens"))
+    completion = _whole_tokens(usage.get("completion_tokens"))
+    if prompt is None or completion is None:
+        return None
+    raw_details = usage.get("prompt_tokens_details", {})
+    if raw_details is None:
+        raw_details = {}
+    if not isinstance(raw_details, dict):
+        return None
+    explicit_cache = "cached_tokens" in raw_details and raw_details["cached_tokens"] is not None
+    if explicit_cache:
+        cached = _whole_tokens(raw_details["cached_tokens"])
+        if cached is None or cached > prompt:
+            return None
+    else:
+        cached = 0
+    if explicit_cache and "cached_input" in spec:
+        basis = "actual_usage_times_recorded_cache_prices"
+    else:
+        basis = "uncached_input_upper_bound"
+    cost = (
+        (prompt - cached) * spec["input"]
+        + cached * spec.get("cached_input", spec["input"])
+        + completion * spec["output"]
+    ) / 1e6
+    stored = dict(usage)
+    stored["prompt_tokens"] = prompt
+    stored["completion_tokens"] = completion
+    details = dict(raw_details)
+    if explicit_cache:
+        details["cached_tokens"] = cached
+        stored["prompt_tokens_details"] = details
+    else:
+        details.pop("cached_tokens", None)
+        if details:
+            stored["prompt_tokens_details"] = details
+        else:
+            stored.pop("prompt_tokens_details", None)
+    return cost, basis, stored
+
+
+def charge_is_accounted(attempt: dict[str, Any]) -> bool:
+    """True when the journal can explain the dollars held for this attempt.
+
+    A priced usage line is explained. A successful HTTP body that is not a
+    completion has nothing to price, so the retained reservation is the charge.
+    An HTTP error, and a real completion with missing usage, stay unknown.
+    """
+    if attempt.get("cost_known"):
+        return True
+    status = attempt.get("status")
+    return (
+        attempt.get("ok") is False
+        and isinstance(status, int)
+        and 200 <= status < 300
+        and attempt.get("usage") is None
+        and attempt.get("cost_usd") == attempt.get("reserved_usd")
+    )
 
 
 class Budget:
@@ -178,33 +255,14 @@ class MeteredTransport(httpx.AsyncBaseTransport):
                             event["upstream_" + field] = payload[field]
                 usage = payload.get("usage") if isinstance(payload, dict) else None
                 if isinstance(usage, dict):
-                    counts = [usage.get("prompt_tokens"), usage.get("completion_tokens")]
-                    counts_valid = all(
-                        isinstance(n, int) and not isinstance(n, bool) and n >= 0 for n in counts
-                    )
-                    details = usage.get("prompt_tokens_details") or {}
-                    cached = details.get("cached_tokens", 0) if isinstance(details, dict) else None
-                    cache_valid = (
-                        isinstance(cached, int)
-                        and not isinstance(cached, bool)
-                        and counts_valid
-                        and 0 <= cached <= cast(int, counts[0])
-                    )
-                    if counts_valid and cache_valid:
-                        cost = (
-                            (cast(int, counts[0]) - cast(int, cached)) * spec["input"]
-                            + cast(int, cached) * spec.get("cached_input", spec["input"])
-                            + cast(int, counts[1]) * spec["output"]
-                        ) / 1e6
-                        event["cost_basis"] = (
-                            "actual_usage_times_recorded_cache_prices"
-                            if "cached_tokens" in details and "cached_input" in spec
-                            else "uncached_input_upper_bound"
-                        )
+                    priced = _settle_token_usage(usage, spec)
+                    if priced is not None:
+                        cost, basis, stored_usage = priced
                         event.update(
                             cost_usd=cost,
                             cost_known=True,
-                            usage=usage,
+                            cost_basis=basis,
+                            usage=stored_usage,
                             returned_model=payload.get("model"),
                         )
                     billed = usage.get("cost")
@@ -216,8 +274,12 @@ class MeteredTransport(httpx.AsyncBaseTransport):
                         and billed >= 0
                     ):
                         event.update(
-                            cost_usd=float(billed), cost_known=True, cost_basis="provider_reported"
+                            cost_usd=float(billed),
+                            cost_known=True,
+                            cost_basis="provider_reported",
                         )
+                        if event.get("usage") is None:
+                            event["usage"] = dict(usage)
                     ticks = usage.get("cost_in_usd_ticks")
                     if (
                         request.url.host == "api.x.ai"
@@ -229,6 +291,10 @@ class MeteredTransport(httpx.AsyncBaseTransport):
                             cost_known=True,
                             cost_basis="xai_reported_usd_ticks",
                         )
+                if response.is_success and not accepts_nonstream_completion(
+                    payload, response.headers.get("content-type")
+                ):
+                    event["ok"] = False
             except (ValueError, TypeError):
                 event["ok"] = False
             return response

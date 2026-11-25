@@ -53,7 +53,10 @@ def export_snapshot(source: Path, out: Path) -> None:
                 )
                 usage = attempt.get("usage")
                 saved["usage"] = (
-                    select(usage, "prompt_tokens completion_tokens total_tokens cost_in_usd_ticks")
+                    select(
+                        usage,
+                        "prompt_tokens completion_tokens total_tokens cost cost_in_usd_ticks",
+                    )
                     if isinstance(usage, dict)
                     else None
                 )
@@ -95,6 +98,16 @@ def verify_snapshot(root: Path) -> None:
                 cost = attempt["reserved_usd"]
             elif attempt["cost_basis"] == "xai_reported_usd_ticks":
                 cost = usage["cost_in_usd_ticks"] / 1e10
+            elif attempt["cost_basis"] == "provider_reported":
+                billed = usage.get("cost")
+                if (
+                    isinstance(billed, bool)
+                    or not isinstance(billed, (int, float))
+                    or not math.isfinite(billed)
+                    or billed < 0
+                ):
+                    raise ValueError("Invalid provider-reported cost")
+                cost = float(billed)
             elif attempt["cost_basis"] in {
                 "actual_usage_times_recorded_cache_prices",
                 "uncached_input_upper_bound",

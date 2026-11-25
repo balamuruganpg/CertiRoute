@@ -4,9 +4,15 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal, Self
 
-from pydantic import AwareDatetime, Field, model_validator
+from pydantic import (
+    AwareDatetime,
+    Field,
+    SerializerFunctionWrapHandler,
+    model_serializer,
+    model_validator,
+)
 
-from certiroute.calibration.crc import crc_lambda
+from certiroute.calibration.crc import certified_lambda
 from certiroute.calibration.losses import regret
 from certiroute.config import ConfigModel, GatewayConfig, MetricConfig, ScopeConfig
 from certiroute.provenance import content_hash as content_hash
@@ -41,6 +47,10 @@ class CalibrationArtifact(ConfigModel):
     B: float = Field(default=1.0, ge=1, le=1)
     n: int = Field(gt=0)
     lambda_by_epsilon: dict[str, float] = Field(min_length=1)
+    # Feature-vector hash -> prompt hashes calibrated at regret 0, and only when
+    # every calibrated row with that vector had regret 0. An unseen prompt that
+    # collides with one of these vectors is outside what this artifact measured.
+    zero_regret_features: dict[str, list[str]] = Field(default_factory=dict)
     router: dict[str, str]
     models: dict[str, str]
     quality_metric: MetricConfig
@@ -48,6 +58,14 @@ class CalibrationArtifact(ConfigModel):
     data: DataProvenance
     created_at: AwareDatetime
     expires_at: AwareDatetime
+
+    @model_serializer(mode="wrap")
+    def serialize_artifact(self, handler: SerializerFunctionWrapHandler) -> dict[str, object]:
+        # Omit the empty map so artifacts written before this field still hash.
+        result: dict[str, object] = handler(self)
+        if not self.zero_regret_features:
+            result.pop("zero_regret_features", None)
+        return result
 
     def digest(self) -> str:
         return "cal_" + content_hash(self.model_dump(mode="json", exclude={"calibration_id"}))
@@ -110,6 +128,7 @@ def build_artifact(
     scores, regrets = [], []
     seen: set[str] = set()
     signatures: list[frozenset[str]] = []
+    feature_rows: dict[str, list[tuple[str, float]]] = {}
     for row in rows:
         request = with_generation_defaults(row.request, config.scope)
         if not in_calibrated_scope(request, config.scope):
@@ -121,8 +140,16 @@ def build_artifact(
             raise ValueError("Duplicate calibration prompt; deduplicate before calibration.")
         seen.add(prompt_hash)
         signatures.append(signature)
-        scores.append(predictor.score(extract_features(request)))
-        regrets.append(regret(row.q_strong, row.q_cheap))
+        features = extract_features(request)
+        loss = regret(row.q_strong, row.q_cheap)
+        scores.append(predictor.score(features))
+        regrets.append(loss)
+        feature_rows.setdefault(content_hash(features), []).append((prompt_hash, loss))
+    zero_regret_features = {
+        key: sorted({prompt for prompt, loss in group})
+        for key, group in feature_rows.items()
+        if all(loss == 0 for _, loss in group)
+    }
     now = datetime.now(UTC)
     fields: dict[str, object] = {
         "schema_version": 1,
@@ -131,7 +158,8 @@ def build_artifact(
         "B": 1.0,
         "n": len(rows),
         "lambda_by_epsilon": {
-            str(e): crc_lambda(scores, regrets, e) for e in config.calibration.allowed_epsilons
+            str(e): certified_lambda(scores, regrets, e)
+            for e in config.calibration.allowed_epsilons
         },
         "router": router_identity(config, predictor),
         "models": model_identity(config),
@@ -141,6 +169,8 @@ def build_artifact(
         "created_at": now.isoformat().replace("+00:00", "Z"),
         "expires_at": (now + timedelta(days=valid_days)).isoformat().replace("+00:00", "Z"),
     }
+    if zero_regret_features:
+        fields["zero_regret_features"] = zero_regret_features
     fields["calibration_id"] = "cal_" + content_hash(fields)
     return CalibrationArtifact.model_validate(fields)
 
