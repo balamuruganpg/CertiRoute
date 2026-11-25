@@ -13,6 +13,14 @@ def with_generation_defaults(request: dict[str, object], scope: ScopeConfig) -> 
     return result
 
 
+def _same_setting(actual: object, expected: object) -> bool:
+    # bool is a subclass of int, so False == 0 and True == 1. A JSON boolean is not
+    # a calibrated number.
+    if isinstance(actual, bool) or isinstance(expected, bool):
+        return False
+    return actual == expected
+
+
 def in_calibrated_scope(request: dict[str, object], scope: ScopeConfig) -> bool:
     # Unknown generation options can change quality: only forward them to strong.
     allowed = {"model", "messages", "stream", "temperature", "max_tokens", "top_p", "n"}
@@ -20,10 +28,12 @@ def in_calibrated_scope(request: dict[str, object], scope: ScopeConfig) -> bool:
         allowed.add("stop")
         if request.get("stop") != scope.stop:
             return False
-    if set(request) - allowed or request.get("n", 1) != 1:
+    n_value = request.get("n", 1)
+    if set(request) - allowed or isinstance(n_value, bool) or n_value != 1:
         return False
     if any(
-        request.get(key) != getattr(scope, key) for key in ("temperature", "max_tokens", "top_p")
+        not _same_setting(request.get(key), getattr(scope, key))
+        for key in ("temperature", "max_tokens", "top_p")
     ):
         return False
     messages = request.get("messages")

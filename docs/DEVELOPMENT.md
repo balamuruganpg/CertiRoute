@@ -42,7 +42,8 @@ Edit `configs/gateway.yaml`:
 - Set `CERTIROUTE_API_KEY` to a secret you choose. The gateway ships no usable
   default bearer. If that variable is unset or blank, `GET /v1/models` and
   `POST /v1/chat/completions` reject every credential, including the old
-  published value `certiroute-local`. Gateway credentials are never forwarded
+  published value `certiroute-local`. Setting `CERTIROUTE_API_KEY` to that
+  published string is rejected. Gateway credentials are never forwarded
   upstream.
 - A trusted local process may instead set `CERTIROUTE_ALLOW_INSECURE_LOCAL_KEY=1`
   and leave `CERTIROUTE_API_KEY` unset. The gateway then accepts bearer

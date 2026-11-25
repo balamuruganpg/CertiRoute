@@ -53,6 +53,12 @@ class LearnedWeights(ConfigModel):
         return result
 
     def digest(self) -> str:
+        # Seed is caller provenance. Descent does not read it, so it is not part of
+        # the identity a calibration artifact binds to.
+        return content_hash(self.model_dump(mode="json", exclude={"sha256", "seed"}))
+
+    def _legacy_digest(self) -> str:
+        # Weights fitted before seed was removed from the identity hash.
         return content_hash(self.model_dump(mode="json", exclude={"sha256"}))
 
     @model_validator(mode="after")
@@ -64,7 +70,10 @@ class LearnedWeights(ConfigModel):
             for values in (self.coefficients, self.means, self.scales)
         ) or any(s <= 0 for s in self.scales):
             raise ValueError("Invalid feature dimensions or scales.")
-        if not self.training_signatures or self.sha256 != self.digest():
+        if not self.training_signatures or self.sha256 not in {
+            self.digest(),
+            self._legacy_digest(),
+        }:
             raise ValueError("Missing training provenance or model hash mismatch.")
         return self
 

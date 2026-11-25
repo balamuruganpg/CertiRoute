@@ -3,6 +3,7 @@
 import hashlib
 import json
 import re
+import unicodedata
 
 from certiroute.config import GatewayConfig
 
@@ -17,6 +18,12 @@ def model_identity(config: GatewayConfig) -> dict[str, str]:
         tier: f"{str(provider.base_url).rstrip('/')}::{provider.model}"
         for tier, provider in (("cheap", config.models.cheap), ("strong", config.models.strong))
     }
+
+
+def _fingerprint_text(text: str) -> str:
+    """Fold width variants and drop invisible format characters before tokenization."""
+    folded = unicodedata.normalize("NFKC", text)
+    return "".join(character for character in folded if unicodedata.category(character) != "Cf")
 
 
 def prompt_signature(request: dict[str, object], prefix: str = "") -> frozenset[str]:
@@ -35,7 +42,12 @@ def prompt_signature(request: dict[str, object], prefix: str = "") -> frozenset[
                 raise ValueError("Prompt does not match the bound signature prefix.")
             content = content[len(prefix) :]
             stripped = True
-        words.extend([str(message.get("role")), *re.findall(r"\w+|[+*/=-]", content.lower())])
+        words.extend(
+            [
+                str(message.get("role")),
+                *re.findall(r"\w+|[+*/=-]", _fingerprint_text(content).lower()),
+            ]
+        )
     if not stripped:
         raise ValueError("Missing user question for the bound signature prefix.")
     if len(words) < 3:

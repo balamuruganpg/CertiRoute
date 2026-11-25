@@ -19,6 +19,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # Published development bearer. It is not a startup default: resolved_api_key()
 # returns it only when allow_insecure_local_key is set and api_key is unset.
+# Setting api_key to this exact string is rejected.
 INSECURE_LOCAL_API_KEY = "certiroute-local"
 
 
@@ -45,6 +46,18 @@ class Settings(BaseSettings):
             return value
         if not secret.strip():
             return None
+        return value
+
+    @field_validator("api_key")
+    @classmethod
+    def reject_published_local_key(cls, value: SecretStr | None) -> SecretStr | None:
+        if value is not None and value.get_secret_value() == INSECURE_LOCAL_API_KEY:
+            raise ValueError(
+                "CERTIROUTE_API_KEY must not be the published local bearer "
+                f"{INSECURE_LOCAL_API_KEY!r}. Leave CERTIROUTE_API_KEY unset and set "
+                "CERTIROUTE_ALLOW_INSECURE_LOCAL_KEY=1 to accept that bearer on a "
+                "trusted local process."
+            )
         return value
 
     @field_validator("allow_insecure_local_key", mode="before")

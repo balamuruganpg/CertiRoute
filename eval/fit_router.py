@@ -29,6 +29,8 @@ def fit_router(
     Positive label means zero clipped regret, including cases where cheap wins.
     All scaler statistics and coefficients are fitted exclusively on these rows.
     Hyperparameters are fixed in advance; no calibration/test feedback is used.
+    ``seed`` is stored as caller provenance and is excluded from the model hash.
+    Descent does not read it, so the coefficients and intercept do not depend on it.
     """
     if iterations <= 0 or learning_rate <= 0 or l2 < 0:
         raise ValueError("Invalid optimization settings.")
@@ -87,7 +89,7 @@ def fit_router(
     }
     if config.router.signature_prefix:
         fields["signature_prefix"] = config.router.signature_prefix
-    fields["sha256"] = content_hash(fields)
+    fields["sha256"] = content_hash({key: value for key, value in fields.items() if key != "seed"})
     return LearnedWeights.model_validate(fields)
 
 
@@ -96,7 +98,16 @@ def main() -> None:
     parser.add_argument("--config", type=Path, default=Path("configs/gateway.yaml"))
     parser.add_argument("--input", type=Path, required=True, help="D_router PairedDataset JSON")
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help=(
+            "Stored on the artifact as caller provenance only. Deterministic full-batch "
+            "descent does not read it, so the coefficients, intercept, and model hash "
+            "stay the same."
+        ),
+    )
     args = parser.parse_args()
     config = load_config(args.config)
     raw = args.input.read_bytes()

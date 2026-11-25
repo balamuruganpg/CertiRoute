@@ -345,7 +345,7 @@ certiroute/
 ## 12. Security, config and privacy
 
 - Upstream API keys only via environment variables / secrets; never in artifacts or logs.
-- Gateway auth: one static bearer key from `CERTIROUTE_API_KEY` (MVP). No usable default key is built in. If that variable is unset, `GET /v1/models` and `POST /v1/chat/completions` reject every bearer. `CERTIROUTE_ALLOW_INSECURE_LOCAL_KEY=1` is an explicit local opt-in that accepts the published development key and logs a warning. Admin endpoints are planned and not registered; they would use a separate key.
+- Gateway auth: one static bearer key from `CERTIROUTE_API_KEY` (MVP). No usable default key is built in. If that variable is unset, `GET /v1/models` and `POST /v1/chat/completions` reject every bearer. The published string `certiroute-local` is rejected as `CERTIROUTE_API_KEY`. `CERTIROUTE_ALLOW_INSECURE_LOCAL_KEY=1` is an explicit local opt-in that accepts the published development key and logs a warning. Admin endpoints are planned and not registered; they would use a separate key.
 - Rate limiting: in-memory token bucket per key (MVP); Redis-backed (stretch).
 - Prompt text redaction by default in logs and DB; opt-in flag for development.
 - Datasets keep their original licences; WildChat/LMSYS-style real-user data may be gated; check terms before use.

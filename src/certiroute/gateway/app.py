@@ -3,9 +3,10 @@
 import json
 import logging
 import os
+import re
 import secrets
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import replace
 from typing import Annotated
 from uuid import uuid4
@@ -28,6 +29,34 @@ from certiroute.router.scope import with_generation_defaults
 
 bearer = HTTPBearer(auto_error=False)
 logger = logging.getLogger(__name__)
+# httpx 0.28 parses NO_PROXY as a URL and rejects the bracketed IPv6 form real
+# environments use. Unbracketed addresses, including ::1, are accepted.
+_BRACKETED_IPV6 = re.compile(r"^\[([^\[\]]+)\](?::\d+)?(?:/\d+)?$")
+
+
+def _normalize_no_proxy(value: str) -> str:
+    entries = []
+    for raw in value.split(","):
+        entry = raw.strip()
+        match = _BRACKETED_IPV6.fullmatch(entry)
+        entries.append(match.group(1) if match else entry)
+    return ",".join(entries)
+
+
+@contextmanager
+def _httpx_safe_proxy_env() -> Iterator[None]:
+    saved: dict[str, str] = {}
+    for key, value in list(os.environ.items()):
+        if key.lower() != "no_proxy":
+            continue
+        normalized = _normalize_no_proxy(value)
+        if normalized != value:
+            saved[key] = value
+            os.environ[key] = normalized
+    try:
+        yield
+    finally:
+        os.environ.update(saved)
 
 
 def error_response(status: int, message: str, code: str) -> JSONResponse:
@@ -84,7 +113,9 @@ def create_app(
             logger.warning("Calibration unavailable or invalid; serving strong-only.")
             artifact = None
         env_values = dotenv_values(".env")
-        async with httpx.AsyncClient(transport=transport, follow_redirects=False) as client:
+        with _httpx_safe_proxy_env():
+            client = httpx.AsyncClient(transport=transport, follow_redirects=False)
+        async with client:
             for tier in ("cheap", "strong"):
                 provider_config = getattr(config.models, tier)
                 key = os.environ.get(
@@ -94,7 +125,7 @@ def create_app(
             yield
         providers.clear()
 
-    application = FastAPI(title="CertiRoute", version="0.0.1", lifespan=lifespan)
+    application = FastAPI(title="CertiRoute", version="0.0.2", lifespan=lifespan)
 
     def authenticated(
         credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
