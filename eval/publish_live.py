@@ -7,15 +7,33 @@ import math
 from pathlib import Path
 from typing import Any
 
+from certiroute.provenance import content_hash
 from eval.live import summarize_calls
 from eval.offline import write_json
+
+# Pinned independently of the files under verification. The digest covers the
+# names and exact bytes of all four files in the reviewed live-gsm8k-v1 release.
+LIVE_GSM8K_V1_SHA256 = "1e96c3fd1a1719f645feb2261af33659fd7c2d29bc3d2e97134094f957f1ea85"
+
+
+def _snapshot_files(root: Path) -> dict[str, bytes]:
+    required = {"results.json", "splits.json", "observations.jsonl"}
+    names = {path.name for path in root.iterdir()}
+    if names != required and names != required | {"REPORT.md"}:
+        raise ValueError("Incomplete or unexpected live snapshot file set")
+    return {name: (root / name).read_bytes() for name in names}
+
+
+def _snapshot_digest(files: dict[str, bytes]) -> str:
+    return content_hash({name: hashlib.sha256(raw).hexdigest() for name, raw in files.items()})
 
 
 def select(value: dict[str, Any], fields: str) -> dict[str, Any]:
     return {key: value[key] for key in fields.split() if key in value}
 
 
-def export_snapshot(source: Path, out: Path) -> None:
+def export_snapshot(source: Path, out: Path) -> str:
+    """Export public files and return the digest to retain separately for verification."""
     raw = (source / "results.json").read_bytes()
     original = json.loads(raw)
     if original.get("status") != "complete":
@@ -49,7 +67,7 @@ def export_snapshot(source: Path, out: Path) -> None:
                 saved = select(
                     attempt,
                     "tier ok cost_usd reserved_usd cost_known started_at "
-                    "status cost_basis returned_model latency_ms retry_after_seconds",
+                    "status http_status cost_basis returned_model latency_ms retry_after_seconds",
                 )
                 usage = attempt.get("usage")
                 saved["usage"] = (
@@ -78,15 +96,19 @@ def export_snapshot(source: Path, out: Path) -> None:
         "configuration omitted. This snapshot is not an executable provider config.",
     }
     write_json(out / "results.json", report)
+    return _snapshot_digest(_snapshot_files(out))
 
 
-def verify_snapshot(root: Path) -> None:
-    report = json.loads((root / "results.json").read_bytes())
-    raw = (root / "observations.jsonl").read_bytes()
+def verify_snapshot(root: Path, expected_sha256: str = LIVE_GSM8K_V1_SHA256) -> None:
+    files = _snapshot_files(root)
+    if _snapshot_digest(files) != expected_sha256:
+        raise ValueError("Live snapshot checksum mismatch")
+    report = json.loads(files["results.json"])
+    raw = files["observations.jsonl"]
     if hashlib.sha256(raw).hexdigest() != report["publication"]["observations_sha256"]:
         raise ValueError("Observation checksum mismatch")
     observations = [json.loads(line) for line in raw.splitlines()]
-    splits = json.loads((root / "splits.json").read_bytes())
+    splits = json.loads(files["splits.json"])
     test_ids = splits["test"]
     policies = {"cheap-only", "strong-only", "CertiRoute"}
     groups: dict[str, dict[str, Any]] = {}
@@ -179,13 +201,18 @@ def main() -> None:
     parser.add_argument("--source", type=Path)
     parser.add_argument("--out", type=Path)
     parser.add_argument("--verify", type=Path)
+    parser.add_argument(
+        "--expected-sha256",
+        default=LIVE_GSM8K_V1_SHA256,
+        help="Trusted digest from publication (defaults to the frozen live-gsm8k-v1 release)",
+    )
     args = parser.parse_args()
     if args.verify:
-        verify_snapshot(args.verify)
+        verify_snapshot(args.verify, args.expected_sha256)
         print("Frozen live metrics and test-output quality verified offline; no provider calls.")
     elif args.source and args.out:
-        export_snapshot(args.source, args.out)
-        print(f"Published snapshot: {args.out}")
+        digest = export_snapshot(args.source, args.out)
+        print(f"Published snapshot: {args.out} (SHA-256: {digest})")
     else:
         parser.error("Use --verify SNAPSHOT, or --source PRIVATE_RUN --out NEW_SNAPSHOT")
 

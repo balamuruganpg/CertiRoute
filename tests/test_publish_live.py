@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from eval.publish_live import export_snapshot, verify_snapshot
+from eval.publish_live import _snapshot_digest, export_snapshot, verify_snapshot
 
 
 def test_export_excludes_private_metadata_and_preserves_metrics(tmp_path):
@@ -107,5 +107,7 @@ def test_verify_rejects_inconsistent_derived_evidence(tmp_path, field):
     report["publication"]["observations_sha256"] = hashlib.sha256(raw).hexdigest()
     (tmp_path / "results.json").write_text(json.dumps(report))
     (tmp_path / "splits.json").write_text(json.dumps(splits))
-    with pytest.raises(ValueError):
-        verify_snapshot(tmp_path)
+    # Give the verifier a matching digest to exercise its checks on the derived evidence.
+    digest = _snapshot_digest({path.name: path.read_bytes() for path in tmp_path.iterdir()})
+    with pytest.raises(ValueError, match="Regret|Held-out test IDs|Attempt cost"):
+        verify_snapshot(tmp_path, digest)

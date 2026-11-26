@@ -150,9 +150,9 @@ def test_all_success_calibration_does_not_certify_every_positive_score():
     assert certified_lambda([0.2] * 49, [0] * 49, 0.02) == 1
     assert crc_lambda([0.9] * 8, [0] * 8, 0.10) == 1
     assert certified_lambda([0.9] * 8, [0] * 8, 0.10) == 1
-    # Observed failures can still make lambda 0 the CRC choice. That value stays.
+    # Zero-scored failures leave the raw CRC minimum at zero and cannot certify it.
     assert crc_lambda([0, 0], [1, 1], 1 / 3) == 0
-    assert certified_lambda([0, 0], [1, 1], 1 / 3) == 0
+    assert certified_lambda([0, 0], [1, 1], 1 / 3) == 1
 
 
 def test_all_success_artifact_routes_low_and_high_scores_strong(tmp_path):
@@ -250,17 +250,17 @@ def test_a_regret_inside_the_calibration_set_pins_the_tied_score(tmp_path):
     for text in ("abc 123", "xyz 123", "qqq 123"):
         decision = route(_ask(config, text), epsilon=0.5, config=config, artifact=artifact)
         assert (decision.tier, decision.reason) == ("strong", "calibrated")
-    assert "zero_regret_features" not in artifact.model_dump()
+    assert artifact.model_dump()["zero_regret_features"] == {}
 
 
-def test_positive_regret_only_artifact_omits_the_empty_collision_map(tmp_path):
+def test_positive_regret_only_artifact_records_the_empty_collision_map(tmp_path):
     train = [_row("Add 2 + 2", cheap=1), _row("Obsolete harmonica factory essay " * 30, cheap=0)]
     calibration = [
         _row(f"Failure only sample {i} about velvet compass {i}.", cheap=0) for i in range(4)
     ]
     _config, artifact, _predictor = _fit(tmp_path, train, calibration, [0.5])
     assert artifact.zero_regret_features == {}
-    assert "zero_regret_features" not in artifact.model_dump()
+    assert artifact.model_dump()["zero_regret_features"] == {}
 
 
 def _cheap_mode(tmp_path, monkeypatch, upstream):
@@ -291,6 +291,10 @@ def _cheap_mode(tmp_path, monkeypatch, upstream):
         {"choices": [{"message": {"role": "assistant", "content": 5}}]},
         {"choices": [{"message": {"role": "assistant", "content": True}}]},
         {"choices": [{"message": {"role": "assistant"}}]},
+        pytest.param(
+            {"choices": [{"message": {"content": "partial"}, "error": {"message": "overloaded"}}]},
+            id="choice-error",
+        ),
         {"error": {"message": "overloaded"}, "choices": [{"message": {"content": "partial"}}]},
     ],
 )
@@ -389,6 +393,19 @@ def _stream_cheap(tmp_path, monkeypatch, chunks_for):
         b"{",
         b'[{"error":{"message":"overloaded"}}]',
         b'data: [{"error":{"message":"overloaded"}}]\n\n',
+        pytest.param(
+            b'data: {"choices":[{"delta":{"tool_calls":[{"index":0}]}}]}\n\n',
+            id="tool-call-delta",
+        ),
+        pytest.param(b'data: {"choices":[{"delta":{"content":[1]}}]}\n\n', id="nontext-delta"),
+        pytest.param(
+            b'data: {"choices":[{"delta":{"content":"partial"},"error":{}}]}\n\n',
+            id="stream-choice-error",
+        ),
+        pytest.param(
+            b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n',
+            id="terminal-only-delta",
+        ),
         b"data: null\n\n",
         b"data: [DONE]\n\n",
         b"data: \n\n",
@@ -429,6 +446,8 @@ def test_split_json_before_a_valid_frame_is_not_committed(tmp_path, monkeypatch)
     [
         b'data: {"choices":[{"delta":{"content":"Hi"}}]}\n\n',
         b'data: {"choices":[{"delta":{"role":"assistant"}}]}\n\n',
+        b'data: {"choices":[{"delta":{"content":"Hi"}}]}\n\n'
+        b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n',
         b': keep-alive\n\ndata: {"choices":[{"delta":{"content":"Hi"}}]}\n\n',
     ],
 )
@@ -749,10 +768,10 @@ def _publish_and_verify(tmp_path: Path, attempt: dict[str, object], cost: float)
         encoding="utf-8",
     )
     out = tmp_path / "public"
-    export_snapshot(source, out)
+    digest = export_snapshot(source, out)
     saved = json.loads((out / "observations.jsonl").read_text(encoding="utf-8"))
     assert saved["attempts"][0]["usage"]["cost"] == attempt["usage"]["cost"]
-    verify_snapshot(out)
+    verify_snapshot(out, digest)
 
 
 def test_chat_completions_stay_fail_closed_without_a_configured_key(monkeypatch):

@@ -31,6 +31,7 @@ from certiroute.calibration.artifact import (
 from certiroute.config import GatewayConfig, Settings
 from certiroute.gateway.app import create_app
 from certiroute.provenance import content_hash, overlaps, prompt_signature
+from certiroute.providers.openai_compat import accepts_nonstream_completion, load_response_json
 from certiroute.router.predictor import save_weights
 from eval.fit_router import fit_router
 from eval.fixtures import last_integer
@@ -264,19 +265,23 @@ async def study(
         phase: str,
     ) -> dict[str, Any]:
         await asyncio.sleep(interval)
-        start, index = time.perf_counter(), len(meter.calls)
+        start = time.perf_counter()
         output, status, ok = "", None, False
-        try:
-            response = await client.post(url, json=body, headers={"Authorization": "Bearer " + key})
-            status = response.status_code
-            if response.is_success:
-                value = response.json()["choices"][0]["message"]["content"]
-                if isinstance(value, str):
-                    output, ok = value, True
-        except (httpx.HTTPError, KeyError, IndexError, TypeError, ValueError):
-            # Never print upstream body/exception text: it can contain sensitive data.
-            pass
-        attempts = meter.calls[index:]
+        with meter.capture_attempts() as attempts:
+            try:
+                response = await client.post(
+                    url, json=body, headers={"Authorization": "Bearer " + key}
+                )
+                status = response.status_code
+                if response.is_success:
+                    value = load_response_json(response.content)
+                    if isinstance(value, dict) and accepts_nonstream_completion(
+                        value, response.headers.get("content-type")
+                    ):
+                        output, ok = value["choices"][0]["message"]["content"], True
+            except (httpx.HTTPError, KeyError, IndexError, TypeError, ValueError):
+                # Never print upstream body/exception text: it can contain sensitive data.
+                pass
         if budget.halted:
             raise ValueError("Unexpected provider charge; halt before reporting complete")
         # Budget exhaustion causes zero attempts. Stop rather than fabricate a provider error.

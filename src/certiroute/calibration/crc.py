@@ -10,15 +10,12 @@ def certified_lambda(
 ) -> float:
     """Threshold used to certify cheap routing.
 
-    ``crc_lambda`` is the smallest feasible lambda. When every calibration regret
-    is 0, that corrected risk does not depend on the score: it is ``B/(n+1)`` at
-    every lambda. The smallest value is then 0 whenever ``eps >= B/(n+1)``, and a
-    scorer that stays strictly above 0 certifies every prompt as cheap. No failure
-    was observed, so the sample cannot bound selective risk. The certified
-    threshold is 1 (always strong), the same fallback used when no lambda is feasible.
+    With a strict score > lambda rule, failures scored at zero never enter
+    the selected set. If no positive-score row had positive regret, the risk
+    is constant across all feasible thresholds. Use the always-strong policy.
     """
     threshold = crc_lambda(scores, regrets, eps, B)
-    if threshold == 0.0 and not any(regret > 0 for regret in regrets):
+    if threshold == 0 and not any(s > 0 and r > 0 for s, r in zip(scores, regrets, strict=True)):
         return 1.0
     return threshold
 

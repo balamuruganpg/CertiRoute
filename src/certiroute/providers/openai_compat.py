@@ -31,7 +31,8 @@ def _reject_nonfinite_token(text: str) -> float:
     raise JSONDecodeError("Non-finite number", text, 0)
 
 
-def _load_json(text: str | bytes) -> object:
+def load_response_json(text: str | bytes | bytearray) -> object:
+    """Parse response JSON with finite numbers only."""
     return json.loads(
         text,
         parse_float=_reject_nonfinite_float,
@@ -40,7 +41,7 @@ def _load_json(text: str | bytes) -> object:
 
 
 def _message_text(choice: object) -> bool:
-    if not isinstance(choice, dict):
+    if not isinstance(choice, dict) or choice.get("error") is not None:
         return False
     message = choice.get("message")
     return isinstance(message, dict) and isinstance(message.get("content"), str)
@@ -67,21 +68,30 @@ def accepts_nonstream_completion(payload: object, content_type: str | None = Non
     return not _is_html(content_type) and _is_completion(payload)
 
 
-def _is_stream_payload(payload: object) -> bool:
-    """One SSE JSON value: no error object, and a delta or a text message."""
+def _is_stream_payload(payload: object, *, started: bool = False) -> bool:
+    """Accept text messages and text or assistant-role deltas without errors."""
     if not isinstance(payload, dict) or ("error" in payload and payload["error"] is not None):
         return False
     choices = payload.get("choices")
     if not isinstance(choices, list) or not choices:
         return False
     for choice in choices:
-        if not isinstance(choice, dict):
+        if not isinstance(choice, dict) or choice.get("error") is not None:
             return False
-        if isinstance(choice.get("delta"), dict):
-            continue
-        if _message_text(choice):
-            continue
-        return False
+        if "delta" in choice:
+            delta = choice["delta"]
+            if not isinstance(delta, dict) or delta.keys() - {"role", "content"}:
+                return False
+            if not delta and not (
+                started and choice.get("finish_reason") in ("stop", "length", "content_filter")
+            ):
+                return False
+            if "role" in delta and delta["role"] != "assistant":
+                return False
+            if "content" in delta and not isinstance(delta["content"], str):
+                return False
+        elif not _message_text(choice):
+            return False
     return True
 
 
@@ -101,7 +111,7 @@ def _chunk_is_completion_start(chunk: bytes) -> bool:
         return False
     if stripped[0] in "{[":
         try:
-            payload = _load_json(stripped)
+            payload = load_response_json(stripped)
         except JSONDecodeError:
             return False
         return _is_stream_payload(payload)
@@ -122,10 +132,10 @@ def _chunk_is_completion_start(chunk: bytes) -> bool:
         if payload_text in ("", "[DONE]"):
             return True
         try:
-            payload = _load_json(payload_text)
+            payload = load_response_json(payload_text)
         except JSONDecodeError:
             return False
-        if not _is_stream_payload(payload):
+        if not _is_stream_payload(payload, started=saw_payload):
             return False
         saw_payload = True
         return True
@@ -199,7 +209,7 @@ class OpenAICompatProvider:
                     )
                 await response.aread()
                 try:
-                    data = _load_json(response.content)
+                    data = load_response_json(response.content)
                 except (JSONDecodeError, UnicodeDecodeError) as exc:
                     raise ProviderError("Upstream returned an invalid chat completion.") from exc
                 if not accepts_nonstream_completion(data, response.headers.get("content-type")):

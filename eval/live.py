@@ -1,17 +1,21 @@
 """Metered live study primitives. Secrets never enter the journal or report."""
 
+import asyncio
 import json
 import math
 import os
 import time
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import httpx
 
-from certiroute.providers.openai_compat import accepts_nonstream_completion
+from certiroute.providers.openai_compat import accepts_nonstream_completion, load_response_json
 from eval.repeated import quantile
 
 
@@ -75,27 +79,87 @@ def _settle_token_usage(
 def charge_is_accounted(attempt: dict[str, Any]) -> bool:
     """True when the journal can explain the dollars held for this attempt.
 
-    A priced usage line is explained. A successful HTTP body that is not a
-    completion has nothing to price, so the retained reservation is the charge.
-    An HTTP error, and a real completion with missing usage, stay unknown.
+    Interrupted attempts and rejected HTTP successes retain their reservation
+    when there is no usage to price. HTTP failures and successful completions
+    with missing usage have unknown costs.
     """
     if attempt.get("cost_known"):
         return True
     status = attempt.get("status")
+    reserved = attempt.get("reserved_usd")
     return (
         attempt.get("ok") is False
-        and isinstance(status, int)
-        and 200 <= status < 300
+        and (status in ("timeout", "cancelled") or (type(status) is int and 200 <= status < 300))
         and attempt.get("usage") is None
-        and attempt.get("cost_usd") == attempt.get("reserved_usd")
+        and reserved is not None
+        and attempt.get("cost_usd") == reserved
     )
 
 
-class Budget:
-    """Append-only reservation journal; interrupted attempts retain their full reservation.
+def _record_response(
+    event: dict[str, Any],
+    response: httpx.Response,
+    received: bytearray,
+    spec: dict[str, Any],
+    host: str | None,
+) -> None:
+    # An interrupted read can still have received the entire JSON object.
+    try:
+        payload = load_response_json(received)
+    except (ValueError, RecursionError):
+        return
+    if not isinstance(payload, dict):
+        return
+    event["ok"] = (
+        event["status"] == response.status_code
+        and response.is_success
+        and accepts_nonstream_completion(payload, response.headers.get("content-type"))
+    )
+    for field in ("id", "provider"):
+        if isinstance(payload.get(field), str):
+            event["upstream_" + field] = payload[field]
+    usage = payload.get("usage")
+    if not isinstance(usage, dict):
+        return
+    priced = _settle_token_usage(usage, spec)
+    if priced is not None:
+        cost, basis, stored_usage = priced
+        event.update(
+            cost_usd=cost,
+            cost_known=True,
+            cost_basis=basis,
+            usage=stored_usage,
+            returned_model=payload.get("model"),
+        )
+    billed = usage.get("cost")
+    if (
+        host == "openrouter.ai"
+        and isinstance(billed, (int, float))
+        and not isinstance(billed, bool)
+        and math.isfinite(billed)
+        and billed >= 0
+    ):
+        event.update(
+            cost_usd=float(billed),
+            cost_known=True,
+            cost_basis="provider_reported",
+        )
+        if event["usage"] is None:
+            event["usage"] = dict(usage)
+    ticks = usage.get("cost_in_usd_ticks")
+    if host == "api.x.ai" and type(ticks) is int and 0 <= ticks <= 10**15:
+        event.update(
+            cost_usd=ticks / 1e10,
+            cost_known=True,
+            cost_basis="xai_reported_usd_ticks",
+        )
 
-    The command takes a process lock before using this object. One sequential study
-    owns the ledger; callers must not instantiate concurrent writers.
+
+class Budget:
+    """Append-only journal; unpriced interruptions retain their reservation.
+
+    The command takes a process lock. One study on a single event loop owns
+    the ledger, including any overlapping requests.
     """
 
     def __init__(self, path: Path, limit: float, run_limit: float | None = None) -> None:
@@ -180,16 +244,30 @@ class MeteredTransport(httpx.AsyncBaseTransport):
     ) -> None:
         self.upstream, self.budget, self.providers = upstream, budget, providers
         self.calls: list[dict[str, Any]] = []
+        self._attempts: ContextVar[list[dict[str, Any]] | None] = ContextVar(
+            "metered_attempts", default=None
+        )
+
+    @contextmanager
+    def capture_attempts(self) -> Iterator[list[dict[str, Any]]]:
+        """Collect the upstream attempts for one logical request, including fallback."""
+        attempts: list[dict[str, Any]] = []
+        token = self._attempts.set(attempts)
+        try:
+            yield attempts
+        finally:
+            self._attempts.reset(token)
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-        spec = self.providers[request.url.host]
+        host = request.url.host
+        spec = self.providers[host]
         body = json.loads(request.content)
         if body.get("model") != spec["model"] or body.get("stream"):
             raise ValueError("Unmetered model or streaming request forbidden")
         maximum = body.get("max_tokens")
         if not isinstance(maximum, int) or not 0 < maximum <= 1024:
             raise ValueError("Bounded max_tokens required")
-        if request.url.host == "api.x.ai":
+        if host == "api.x.ai":
             if body["model"] != "grok-4.20-0309-non-reasoning":
                 raise ValueError("Budgeted xAI study requires the fixed non-reasoning model")
             body["max_completion_tokens"] = body.pop("max_tokens")
@@ -202,7 +280,7 @@ class MeteredTransport(httpx.AsyncBaseTransport):
                 json=body,
                 extensions=request.extensions,
             )
-        if request.url.host == "openrouter.ai":
+        if host == "openrouter.ai":
             # Apply equally to direct strong calls and gateway upstream calls, without
             # adding a provider-specific option to the calibrated gateway request scope.
             body["provider"] = {
@@ -228,6 +306,7 @@ class MeteredTransport(httpx.AsyncBaseTransport):
             "id": ident,
             "tier": spec["tier"],
             "ok": False,
+            "status": "transport_error",
             "cost_usd": reserve,
             "reserved_usd": reserve,
             "cost_known": False,
@@ -235,11 +314,11 @@ class MeteredTransport(httpx.AsyncBaseTransport):
             "started_at": datetime.now(UTC).isoformat(),
             "provider_controls": body.get("provider"),
         }
+        response = None
+        received = bytearray()
+        attempts = self._attempts.get()
         try:
             response = await self.upstream.handle_async_request(request)
-            await response.aread()
-            event["status"] = response.status_code
-            event["ok"] = response.is_success
             # Allowlist numeric Retry-After only. Never persist raw response headers.
             try:
                 retry_after = float(response.headers.get("retry-after", ""))
@@ -248,60 +327,39 @@ class MeteredTransport(httpx.AsyncBaseTransport):
             except ValueError:
                 pass
             try:
-                payload = response.json()
-                if isinstance(payload, dict):
-                    for field in ("id", "provider"):
-                        if isinstance(payload.get(field), str):
-                            event["upstream_" + field] = payload[field]
-                usage = payload.get("usage") if isinstance(payload, dict) else None
-                if isinstance(usage, dict):
-                    priced = _settle_token_usage(usage, spec)
-                    if priced is not None:
-                        cost, basis, stored_usage = priced
-                        event.update(
-                            cost_usd=cost,
-                            cost_known=True,
-                            cost_basis=basis,
-                            usage=stored_usage,
-                            returned_model=payload.get("model"),
-                        )
-                    billed = usage.get("cost")
-                    if (
-                        request.url.host == "openrouter.ai"
-                        and isinstance(billed, (int, float))
-                        and not isinstance(billed, bool)
-                        and math.isfinite(billed)
-                        and billed >= 0
-                    ):
-                        event.update(
-                            cost_usd=float(billed),
-                            cost_known=True,
-                            cost_basis="provider_reported",
-                        )
-                        if event.get("usage") is None:
-                            event["usage"] = dict(usage)
-                    ticks = usage.get("cost_in_usd_ticks")
-                    if (
-                        request.url.host == "api.x.ai"
-                        and type(ticks) is int
-                        and 0 <= ticks <= 10**15
-                    ):
-                        event.update(
-                            cost_usd=ticks / 1e10,
-                            cost_known=True,
-                            cost_basis="xai_reported_usd_ticks",
-                        )
-                if response.is_success and not accepts_nonstream_completion(
-                    payload, response.headers.get("content-type")
-                ):
-                    event["ok"] = False
-            except (ValueError, TypeError):
-                event["ok"] = False
-            return response
+                async for chunk in response.aiter_bytes():
+                    received.extend(chunk)
+            finally:
+                await response.aclose()
+            event["status"] = response.status_code
+            # HTTPX has already decoded the body. Attach the upstream headers after
+            # buffering so a Content-Encoding header cannot trigger a second decode.
+            buffered = httpx.Response(
+                response.status_code,
+                content=bytes(received),
+                extensions=response.extensions,
+                default_encoding=response.default_encoding,
+            )
+            buffered.headers = response.headers
+            return buffered
+        except asyncio.CancelledError:
+            event["status"] = "cancelled"
+            raise
+        except (httpx.TimeoutException, TimeoutError):
+            event["status"] = "timeout"
+            raise
         finally:
-            event["latency_ms"] = 1000 * (time.perf_counter() - start)
-            self.calls.append(event)
-            self.budget.settle(ident, event["cost_usd"], event)
+            try:
+                if response is not None:
+                    if event["status"] != response.status_code:
+                        event["http_status"] = response.status_code
+                    _record_response(event, response, received, spec, host)
+            finally:
+                event["latency_ms"] = 1000 * (time.perf_counter() - start)
+                self.calls.append(event)
+                if attempts is not None:
+                    attempts.append(event)
+                self.budget.settle(ident, event["cost_usd"], event)
 
     async def aclose(self) -> None:
         await self.upstream.aclose()

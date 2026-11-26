@@ -8,7 +8,7 @@ from typing import Literal
 from certiroute.calibration.artifact import CalibrationArtifact
 from certiroute.config import GatewayConfig
 from certiroute.provenance import content_hash
-from certiroute.router.features import extract_features
+from certiroute.router import features as prompt_features
 from certiroute.router.predictor import Predictor, load_predictor
 from certiroute.router.scope import in_calibrated_scope
 
@@ -60,7 +60,7 @@ def route(
         artifact.validate_runtime(config, predictor)
         if not in_calibrated_scope(request, config.scope):
             return RoutingDecision("strong", epsilon, "out_of_scope")
-        features = extract_features(request)
+        features = prompt_features.extract_features(request)
         score = predictor.score(features)
         if not isfinite(score) or not 0 <= score <= 1:
             raise ValueError("Invalid router score.")

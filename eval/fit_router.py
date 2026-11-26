@@ -8,7 +8,8 @@ from pathlib import Path
 from certiroute.calibration.artifact import CalibrationRow
 from certiroute.config import GatewayConfig, load_config
 from certiroute.provenance import content_hash, model_identity, overlaps, prompt_signature
-from certiroute.router.features import FEATURE_NAMES, extract_features
+from certiroute.router import features as prompt_features
+from certiroute.router.features import FEATURE_NAMES
 from certiroute.router.predictor import LearnedWeights, save_weights, sigmoid
 from certiroute.router.scope import in_calibrated_scope, with_generation_defaults
 from eval.calibrate import PairedDataset
@@ -44,7 +45,7 @@ def fit_router(
         if any(overlaps(signature, previous) for previous in signatures):
             raise ValueError("Duplicate or near-duplicate training prompt.")
         signatures.append(signature)
-        features.append(extract_features(request))
+        features.append(prompt_features.extract_features(request))
         labels.append(int(row.q_cheap >= row.q_strong))
     if set(labels) != {0, 1}:
         raise ValueError("Training needs both zero-regret and positive-regret examples.")

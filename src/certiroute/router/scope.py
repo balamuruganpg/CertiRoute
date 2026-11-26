@@ -1,7 +1,7 @@
 """Known settings, single-turn text and bounded prompt length."""
 
 from certiroute.config import ScopeConfig
-from certiroute.router.features import extract_features
+from certiroute.router import features as prompt_features
 
 
 def with_generation_defaults(request: dict[str, object], scope: ScopeConfig) -> dict[str, object]:
@@ -45,6 +45,6 @@ def in_calibrated_scope(request: dict[str, object], scope: ScopeConfig) -> bool:
     if roles not in (["user"], ["system", "user"]):
         return False
     try:
-        return extract_features(request)[0] <= scope.max_chars
+        return prompt_features.extract_features(request)[0] <= scope.max_chars
     except ValueError:
         return False

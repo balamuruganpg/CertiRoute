@@ -190,7 +190,7 @@ Open [localhost:8765](http://127.0.0.1:8765). [Dashboard guide](dashboard/README
 Run from the repo root. Use fresh output directories; saved studies are immutable.
 
 ```bash
-# Recompute metrics and re-score the frozen live test outputs (quick)
+# Verify every published snapshot file, then recompute metrics and re-score test outputs
 python -m eval.publish_live --verify results/live-gsm8k-v1
 
 # Re-run the three-benchmark CRC comparison from frozen pairs

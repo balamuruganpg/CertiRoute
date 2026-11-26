@@ -1,5 +1,11 @@
 """Small local prompt features; never uses outputs, labels or provider calls."""
 
+from collections.abc import Callable
+from functools import lru_cache
+from inspect import getsource
+
+from certiroute.provenance import content_hash
+
 FEATURE_NAMES = (
     "characters",
     "words",
@@ -31,3 +37,13 @@ def extract_features(request: dict[str, object]) -> list[float]:
         float(sum(text.count(marker) for marker in (chr(96) * 3, "def ", "class ", "import "))),
         float(sum(t.count("\n") + 1 for t in texts)),
     ]
+
+
+@lru_cache(maxsize=4)
+def extractor_digest(extractor: Callable[[dict[str, object]], list[float]]) -> str:
+    """Bind the ordered feature schema and the implementation used to produce it."""
+    try:
+        source = getsource(extractor)
+    except (OSError, TypeError) as exc:
+        raise ValueError("Cannot identify the feature extractor implementation.") from exc
+    return content_hash({"names": FEATURE_NAMES, "source": source})

@@ -7,8 +7,6 @@ from typing import Literal, Self
 from pydantic import (
     AwareDatetime,
     Field,
-    SerializerFunctionWrapHandler,
-    model_serializer,
     model_validator,
 )
 
@@ -18,13 +16,16 @@ from certiroute.config import ConfigModel, GatewayConfig, MetricConfig, ScopeCon
 from certiroute.provenance import content_hash as content_hash
 from certiroute.provenance import model_identity as model_identity
 from certiroute.provenance import overlaps, prompt_signature
-from certiroute.router.features import extract_features
+from certiroute.router import features as prompt_features
 from certiroute.router.predictor import Predictor, load_predictor
 from certiroute.router.scope import in_calibrated_scope, with_generation_defaults
 
 
 def router_identity(config: GatewayConfig, predictor: Predictor | None = None) -> dict[str, str]:
-    return (predictor or load_predictor(config)).identity
+    return {
+        **(predictor or load_predictor(config)).identity,
+        "extractor_sha256": prompt_features.extractor_digest(prompt_features.extract_features),
+    }
 
 
 class CalibrationRow(ConfigModel):
@@ -40,7 +41,7 @@ class DataProvenance(ConfigModel):
 
 
 class CalibrationArtifact(ConfigModel):
-    schema_version: Literal[1] = 1
+    schema_version: Literal[2] = 2
     calibration_id: str
     method: Literal["crc"] = "crc"
     loss: Literal["clipped_regret_v1"] = "clipped_regret_v1"
@@ -50,7 +51,7 @@ class CalibrationArtifact(ConfigModel):
     # Feature-vector hash -> prompt hashes calibrated at regret 0, and only when
     # every calibrated row with that vector had regret 0. An unseen prompt that
     # collides with one of these vectors is outside what this artifact measured.
-    zero_regret_features: dict[str, list[str]] = Field(default_factory=dict)
+    zero_regret_features: dict[str, list[str]]
     router: dict[str, str]
     models: dict[str, str]
     quality_metric: MetricConfig
@@ -58,14 +59,6 @@ class CalibrationArtifact(ConfigModel):
     data: DataProvenance
     created_at: AwareDatetime
     expires_at: AwareDatetime
-
-    @model_serializer(mode="wrap")
-    def serialize_artifact(self, handler: SerializerFunctionWrapHandler) -> dict[str, object]:
-        # Omit the empty map so artifacts written before this field still hash.
-        result: dict[str, object] = handler(self)
-        if not self.zero_regret_features:
-            result.pop("zero_regret_features", None)
-        return result
 
     def digest(self) -> str:
         return "cal_" + content_hash(self.model_dump(mode="json", exclude={"calibration_id"}))
@@ -140,7 +133,7 @@ def build_artifact(
             raise ValueError("Duplicate calibration prompt; deduplicate before calibration.")
         seen.add(prompt_hash)
         signatures.append(signature)
-        features = extract_features(request)
+        features = prompt_features.extract_features(request)
         loss = regret(row.q_strong, row.q_cheap)
         scores.append(predictor.score(features))
         regrets.append(loss)
@@ -152,7 +145,7 @@ def build_artifact(
     }
     now = datetime.now(UTC)
     fields: dict[str, object] = {
-        "schema_version": 1,
+        "schema_version": 2,
         "method": "crc",
         "loss": "clipped_regret_v1",
         "B": 1.0,
@@ -161,6 +154,7 @@ def build_artifact(
             str(e): certified_lambda(scores, regrets, e)
             for e in config.calibration.allowed_epsilons
         },
+        "zero_regret_features": zero_regret_features,
         "router": router_identity(config, predictor),
         "models": model_identity(config),
         "quality_metric": config.quality_metric.model_dump(mode="json"),
@@ -169,8 +163,6 @@ def build_artifact(
         "created_at": now.isoformat().replace("+00:00", "Z"),
         "expires_at": (now + timedelta(days=valid_days)).isoformat().replace("+00:00", "Z"),
     }
-    if zero_regret_features:
-        fields["zero_regret_features"] = zero_regret_features
     fields["calibration_id"] = "cal_" + content_hash(fields)
     return CalibrationArtifact.model_validate(fields)
 
