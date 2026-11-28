@@ -1,5 +1,6 @@
 """Content-addressed CRC artifacts bound to the serving policy configuration."""
 
+import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Literal, Self
@@ -14,17 +15,26 @@ from certiroute.calibration.crc import certified_lambda
 from certiroute.calibration.losses import regret
 from certiroute.config import ConfigModel, GatewayConfig, MetricConfig, ScopeConfig
 from certiroute.provenance import content_hash as content_hash
+from certiroute.provenance import implementation_digest, overlaps, prompt_signature
 from certiroute.provenance import model_identity as model_identity
-from certiroute.provenance import overlaps, prompt_signature
 from certiroute.router import features as prompt_features
 from certiroute.router.predictor import Predictor, load_predictor
 from certiroute.router.scope import in_calibrated_scope, with_generation_defaults
 
 
 def router_identity(config: GatewayConfig, predictor: Predictor | None = None) -> dict[str, str]:
+    """Identity of the scorer, the live extractor, and the collision-map hash."""
+    from certiroute.router import policy
+
+    lookup = implementation_digest(policy.content_hash)
+    # Map keys are built with this module's content_hash. Serve-time lookup uses
+    # policy.content_hash. Those are one implementation, or the artifact is not certifiable.
+    if lookup != implementation_digest(content_hash):
+        raise ValueError("Collision lookup hash does not match the calibrated hash.")
     return {
         **(predictor or load_predictor(config)).identity,
         "extractor_sha256": prompt_features.extractor_digest(prompt_features.extract_features),
+        "lookup_sha256": lookup,
     }
 
 
@@ -83,7 +93,11 @@ class CalibrationArtifact(ConfigModel):
         return self
 
     def threshold(self, epsilon: float) -> float:
-        return self.lambda_by_epsilon[str(epsilon)]
+        value = self.lambda_by_epsilon[str(epsilon)]
+        # A stored subnormal is the lambda-0 hole. Do not certify cheap against it.
+        if 0 < value < sys.float_info.min:
+            return 1.0
+        return value
 
     def validate_runtime(self, config: GatewayConfig, predictor: Predictor | None = None) -> None:
         now = datetime.now(UTC)

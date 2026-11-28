@@ -138,8 +138,16 @@ This is one descriptive calibration draw, not a replacement for repeated CRC val
 
 `build/live-budget.jsonl` is a persistent append-only journal, independent of output
 directories. Each request reserves a conservative token/price bound **before sending**;
-each reservation and settlement is flushed to disk. Unknown or interrupted usage keeps
-the whole reservation. Failed runs and new output directories share the same allowance.
+each reservation and settlement is flushed to disk. Opening the journal settles any
+reserve that has no settle, at that reserved amount, and marks the line
+`recovered: unsettled_reservation`. A torn final line is copied to
+`build/live-budget.jsonl.quarantine` and the intact prefix is what reloads; a damaged
+line that is followed by a valid entry still refuses to load. An HTTP 429 with no
+priced usage settles at zero. Usage that arrived as a complete object inside an SSE
+or multi-JSON 429 body is priced. A truncated 429 body does not invent a token count:
+the attempt stays a transport error and keeps the reservation. Timeouts, cancellations,
+and HTTP 200 responses with missing usage also keep the whole reservation. Failed runs
+and new output directories share the same allowance.
 An exclusive `.lock` prevents concurrent writers. Do not change the journal path or delete
 it between retries: that would reset the local accounting. Remove a stale lock only after
 confirming no study process is running; preserve the journal.

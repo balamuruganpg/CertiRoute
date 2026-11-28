@@ -227,6 +227,19 @@ from CI. Large per-draw logs are regenerated locally; saved reports retain check
 
 </details>
 
+## Safeguards
+
+Certificates bind the running feature extractor and the collision-map hash.
+A subnormal CRC threshold does not certify cheap
+routing. Cheap responses that carry tool calls fall back before any client byte,
+including a tool call that arrives after the first text frame. The study ledger
+settles a reserve that is still open after a restart at the reserved amount, and a
+torn final journal line is quarantined beside the file so the intact prefix still
+loads. An HTTP 429 with no priced usage settles at zero, which leaves room for the
+strong fallback; timeouts, cancellations, transport errors, and successful responses
+with missing usage keep the reservation. Replacing an artifact file does not retarget
+a process that has already loaded one.
+
 ## Limitations and next evidence
 
 - **Live target missed:** 12.12% versus 5% in one 100-prompt test draw. Investigate and

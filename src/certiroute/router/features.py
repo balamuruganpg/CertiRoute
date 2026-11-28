@@ -3,6 +3,7 @@
 from collections.abc import Callable
 from functools import lru_cache
 from inspect import getsource
+from types import CodeType
 
 from certiroute.provenance import content_hash
 
@@ -39,11 +40,24 @@ def extract_features(request: dict[str, object]) -> list[float]:
     ]
 
 
-@lru_cache(maxsize=4)
 def extractor_digest(extractor: Callable[[dict[str, object]], list[float]]) -> str:
-    """Bind the ordered feature schema and the implementation used to produce it."""
+    """Bind the feature schema to the live extractor, not a startup snapshot.
+
+    The cache key is the code object. Assigning ``__code__`` after the first
+    call misses that entry and hashes the bytecode that will actually run.
+    """
+    code = getattr(extractor, "__code__", None)
+    if not isinstance(code, CodeType):
+        raise ValueError("Cannot identify the feature extractor implementation.")
+    return _extractor_digest_for_code(code)
+
+
+@lru_cache(maxsize=4)
+def _extractor_digest_for_code(code: CodeType) -> str:
     try:
-        source = getsource(extractor)
+        source = getsource(code)
     except (OSError, TypeError) as exc:
         raise ValueError("Cannot identify the feature extractor implementation.") from exc
-    return content_hash({"names": FEATURE_NAMES, "source": source})
+    return content_hash(
+        {"names": FEATURE_NAMES, "source": source, "bytecode": code.co_code.hex()}
+    )

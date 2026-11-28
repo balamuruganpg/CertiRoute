@@ -7,7 +7,7 @@ from typing import Literal
 
 from certiroute.calibration.artifact import CalibrationArtifact
 from certiroute.config import GatewayConfig
-from certiroute.provenance import content_hash
+from certiroute.provenance import content_hash as content_hash
 from certiroute.router import features as prompt_features
 from certiroute.router.predictor import Predictor, load_predictor
 from certiroute.router.scope import in_calibrated_scope

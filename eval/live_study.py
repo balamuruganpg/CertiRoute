@@ -396,6 +396,7 @@ async def study(
             ),
         )
         save_artifact(artifact, config.calibration.artifact)
+        meter.calibration_id = artifact.calibration_id
         print(
             f"Calibration complete. Starting held-out testing: {spec['test']} prompts "
             f"x 3 policies; {interval:g}s pacing before each request. "

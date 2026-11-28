@@ -40,11 +40,70 @@ def load_response_json(text: str | bytes | bytearray) -> object:
     )
 
 
+def iter_json_documents(text: str) -> list[object]:
+    """Complete JSON values in a body that is not one JSON document.
+
+    SSE ``data:`` lines and concatenated objects are included. A truncated
+    value is skipped; this does not guess a number that was cut off.
+    """
+    decoder = json.JSONDecoder(
+        parse_float=_reject_nonfinite_float,
+        parse_constant=_reject_nonfinite_token,
+    )
+    found: list[object] = []
+
+    def absorb(fragment: str) -> None:
+        index = 0
+        length = len(fragment)
+        while index < length:
+            if fragment[index] not in "{[":
+                index += 1
+                continue
+            try:
+                value, end = decoder.raw_decode(fragment, index)
+            except JSONDecodeError:
+                index += 1
+                continue
+            found.append(value)
+            index = end
+
+    stripped = text.strip()
+    if stripped:
+        try:
+            found.append(decoder.decode(stripped))
+        except JSONDecodeError:
+            absorb(stripped)
+    for line in text.splitlines():
+        data = line.strip()
+        if not data.startswith("data:"):
+            continue
+        data = data[5:].strip()
+        if not data or data == "[DONE]":
+            continue
+        try:
+            found.append(decoder.decode(data))
+        except JSONDecodeError:
+            absorb(data)
+    return found
+
+
+_TOOL_FINISH_REASONS = frozenset({"tool_calls", "function_call"})
+_TEXT_FINISH_REASONS = frozenset({"stop", "length", "content_filter"})
+_MESSAGE_KEYS = frozenset({"role", "content"})
+
+
 def _message_text(choice: object) -> bool:
+    """True for an assistant text message. Tool calls are not text completions."""
     if not isinstance(choice, dict) or choice.get("error") is not None:
         return False
+    if choice.get("finish_reason") in _TOOL_FINISH_REASONS:
+        return False
     message = choice.get("message")
-    return isinstance(message, dict) and isinstance(message.get("content"), str)
+    if not isinstance(message, dict) or message.keys() - _MESSAGE_KEYS:
+        return False
+    if "role" in message and message["role"] != "assistant":
+        return False
+    return isinstance(message.get("content"), str)
 
 
 def _is_completion(data: object) -> bool:
@@ -78,12 +137,14 @@ def _is_stream_payload(payload: object, *, started: bool = False) -> bool:
     for choice in choices:
         if not isinstance(choice, dict) or choice.get("error") is not None:
             return False
+        if choice.get("finish_reason") in _TOOL_FINISH_REASONS:
+            return False
         if "delta" in choice:
             delta = choice["delta"]
             if not isinstance(delta, dict) or delta.keys() - {"role", "content"}:
                 return False
             if not delta and not (
-                started and choice.get("finish_reason") in ("stop", "length", "content_filter")
+                started and choice.get("finish_reason") in _TEXT_FINISH_REASONS
             ):
                 return False
             if "role" in delta and delta["role"] != "assistant":
@@ -186,6 +247,11 @@ class OpenAICompatProvider:
         deadline = asyncio.get_running_loop().time() + self.config.total_timeout
         response: httpx.Response | None = None
         try:
+            # The first frame stays inside this deadline. The rest of the body is
+            # collected under its own timeout below: a nested timeout with the same
+            # deadline can leave the outer context expiring after the inner one
+            # has already turned the cancellation into a stream error.
+            streamed: tuple[AsyncIterator[bytes], bytes] | None = None
             async with asyncio.timeout_at(deadline):
                 response = await self.client.send(upstream_request, stream=True)
                 if not 200 <= response.status_code < 300:
@@ -195,7 +261,9 @@ class OpenAICompatProvider:
                         status_code=status if status in (400, 422, 429) else 502,
                     )
                 if request.get("stream"):
-                    if not response.headers.get("content-type", "").startswith("text/event-stream"):
+                    if not response.headers.get("content-type", "").startswith(
+                        "text/event-stream"
+                    ):
                         raise ProviderError("Upstream did not return an SSE stream.")
                     iterator = response.aiter_bytes()
                     # Fail upward before committing downstream headers/bytes.
@@ -204,18 +272,25 @@ class OpenAICompatProvider:
                         raise ProviderError("Upstream returned an empty stream.")
                     if not _chunk_is_completion_start(first):
                         raise ProviderError("Upstream returned an invalid chat completion.")
-                    return ProviderStream(
-                        self._stream(response, iterator, first, deadline), response.aclose
-                    )
-                await response.aread()
-                try:
-                    data = load_response_json(response.content)
-                except (JSONDecodeError, UnicodeDecodeError) as exc:
-                    raise ProviderError("Upstream returned an invalid chat completion.") from exc
-                if not accepts_nonstream_completion(data, response.headers.get("content-type")):
-                    raise ProviderError("Upstream returned an invalid chat completion.")
-                await response.aclose()
-                return cast(dict[str, object], data)
+                    streamed = (iterator, first)
+                else:
+                    await response.aread()
+                    try:
+                        data = load_response_json(response.content)
+                    except (JSONDecodeError, UnicodeDecodeError) as exc:
+                        raise ProviderError(
+                            "Upstream returned an invalid chat completion."
+                        ) from exc
+                    if not accepts_nonstream_completion(
+                        data, response.headers.get("content-type")
+                    ):
+                        raise ProviderError("Upstream returned an invalid chat completion.")
+                    await response.aclose()
+                    return cast(dict[str, object], data)
+            assert response is not None and streamed is not None
+            iterator, first = streamed
+            chunks, failure = await self._collect_stream(iterator, first, deadline)
+            return ProviderStream(self._replay(response, chunks, failure), response.aclose)
         except BaseException as exc:
             if response is not None:
                 await response.aclose()
@@ -225,21 +300,45 @@ class OpenAICompatProvider:
                 raise ProviderError("Upstream connection or response failed.") from exc
             raise
 
-    async def _stream(
-        self,
-        response: httpx.Response,
-        iterator: AsyncIterator[bytes],
-        first: bytes,
-        deadline: float,
-    ) -> AsyncIterator[bytes]:
+    async def _collect_stream(
+        self, iterator: AsyncIterator[bytes], first: bytes, deadline: float
+    ) -> tuple[list[bytes], ProviderError | None]:
+        """Read the rest of the stream before any client byte is committed.
+
+        A later tool call still falls back. A disconnect after a buffer that is
+        still a complete text stream is replayed and then raised, which is the
+        committed-stream error the gateway turns into an SSE error event.
+        ``TimeoutError`` is produced by ``Timeout.__aexit__`` after the deadline
+        cancels the read, so the handler has to sit outside that block.
+        """
+        chunks = [first]
+        failure: ProviderError | None = None
         try:
             async with asyncio.timeout_at(deadline):
-                yield first
                 async for chunk in iterator:
-                    yield chunk
+                    chunks.append(chunk)
         except (httpx.TimeoutException, TimeoutError) as exc:
-            raise ProviderError("Upstream stream timed out.", 504) from exc
+            failure = ProviderError("Upstream stream timed out.", 504)
+            failure.__cause__ = exc
         except httpx.HTTPError as exc:
-            raise ProviderError("Upstream stream disconnected.") from exc
+            failure = ProviderError("Upstream stream disconnected.")
+            failure.__cause__ = exc
+        if not _chunk_is_completion_start(b"".join(chunks)):
+            if failure is not None:
+                raise failure
+            raise ProviderError("Upstream returned an invalid chat completion.")
+        return chunks, failure
+
+    async def _replay(
+        self,
+        response: httpx.Response,
+        chunks: list[bytes],
+        failure: ProviderError | None,
+    ) -> AsyncIterator[bytes]:
+        try:
+            for chunk in chunks:
+                yield chunk
+            if failure is not None:
+                raise failure
         finally:
             await response.aclose()

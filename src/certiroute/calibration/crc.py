@@ -1,8 +1,18 @@
 """Finite-sample CRC for bounded regret and the strict score > lambda policy."""
 
+import sys
 from bisect import bisect_right
 from collections.abc import Sequence
 from math import fsum, isfinite
+
+
+def _normalized_positive(value: float) -> bool:
+    """True when a score is large enough to be evidence, not underflow.
+
+    Zeros and subnormals compare greater than nothing an ordinary scorer emits.
+    ``value > 0`` is true for the smallest positive float, so it is not the test.
+    """
+    return value >= sys.float_info.min
 
 
 def certified_lambda(
@@ -10,12 +20,19 @@ def certified_lambda(
 ) -> float:
     """Threshold used to certify cheap routing.
 
-    With a strict score > lambda rule, failures scored at zero never enter
-    the selected set. If no positive-score row had positive regret, the risk
-    is constant across all feasible thresholds. Use the always-strong policy.
+    With a strict score > lambda rule, failures scored at zero or flushed into
+    the subnormal range never enter the selected set. If no normalized score
+    had positive regret, or the chosen threshold itself is subnormal, the risk
+    does not support cheap routing. Use the always-strong policy.
     """
     threshold = crc_lambda(scores, regrets, eps, B)
-    if threshold == 0 and not any(s > 0 and r > 0 for s, r in zip(scores, regrets, strict=True)):
+    material_failure = any(
+        _normalized_positive(score) and regret > 0
+        for score, regret in zip(scores, regrets, strict=True)
+    )
+    if 0 < threshold < sys.float_info.min or (
+        threshold < sys.float_info.min and not material_failure
+    ):
         return 1.0
     return threshold
 

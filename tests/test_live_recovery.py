@@ -71,7 +71,11 @@ def test_retry_header_logged_as_safe_number_only(tmp_path, header, expected):
             )
         assert meter.calls[0].get("retry_after_seconds") == expected
         assert "secret" not in budget.path.read_text()
-        assert budget.charged > 0  # Unknown usage remains reserved, including HTTP 429.
+        # A 429 with no priced usage releases the hold. Timeouts still keep it.
+        assert meter.calls[0]["status"] == 429
+        assert meter.calls[0]["cost_known"] is True
+        assert meter.calls[0]["cost_usd"] == 0
+        assert budget.charged == 0
 
     asyncio.run(run())
 

@@ -1,6 +1,7 @@
 """Metered live study primitives. Secrets never enter the journal or report."""
 
 import asyncio
+import hashlib
 import json
 import math
 import os
@@ -15,7 +16,11 @@ from typing import Any
 
 import httpx
 
-from certiroute.providers.openai_compat import accepts_nonstream_completion, load_response_json
+from certiroute.providers.openai_compat import (
+    accepts_nonstream_completion,
+    iter_json_documents,
+    load_response_json,
+)
 from eval.repeated import quantile
 
 
@@ -80,8 +85,10 @@ def charge_is_accounted(attempt: dict[str, Any]) -> bool:
     """True when the journal can explain the dollars held for this attempt.
 
     Interrupted attempts and rejected HTTP successes retain their reservation
-    when there is no usage to price. HTTP failures and successful completions
-    with missing usage have unknown costs.
+    when there is no usage to price. An HTTP 429 with no priced usage is a
+    known zero: the provider refused the request, so the hold is released.
+    Other HTTP failures and successful completions with missing usage keep
+    the reservation and stay unknown.
     """
     if attempt.get("cost_known"):
         return True
@@ -96,28 +103,22 @@ def charge_is_accounted(attempt: dict[str, Any]) -> bool:
     )
 
 
-def _record_response(
+def reservation_usd(messages: object, max_tokens: int, prices: dict[str, Any]) -> float:
+    """Conservative pre-call hold: UTF-8 message bytes plus 1024, times 1.10."""
+    input_rate = prices["input"]
+    output_rate = prices["output"]
+    if not isinstance(input_rate, (int, float)) or not isinstance(output_rate, (int, float)):
+        raise ValueError("Invalid reservation price")
+    input_bound = len(json.dumps(messages, ensure_ascii=False).encode()) + 1024
+    return 1.10 * (input_bound * input_rate + max_tokens * output_rate) / 1e6
+
+
+def _apply_usage_price(
     event: dict[str, Any],
-    response: httpx.Response,
-    received: bytearray,
+    payload: dict[str, Any],
     spec: dict[str, Any],
     host: str | None,
 ) -> None:
-    # An interrupted read can still have received the entire JSON object.
-    try:
-        payload = load_response_json(received)
-    except (ValueError, RecursionError):
-        return
-    if not isinstance(payload, dict):
-        return
-    event["ok"] = (
-        event["status"] == response.status_code
-        and response.is_success
-        and accepts_nonstream_completion(payload, response.headers.get("content-type"))
-    )
-    for field in ("id", "provider"):
-        if isinstance(payload.get(field), str):
-            event["upstream_" + field] = payload[field]
     usage = payload.get("usage")
     if not isinstance(usage, dict):
         return
@@ -155,11 +156,147 @@ def _record_response(
         )
 
 
-class Budget:
-    """Append-only journal; unpriced interruptions retain their reservation.
+def _price_embedded_usage(
+    event: dict[str, Any],
+    received: bytes | bytearray,
+    spec: dict[str, Any],
+    host: str | None,
+) -> None:
+    """Price usage that arrived whole inside a non-single-JSON body."""
+    try:
+        text = bytes(received).decode("utf-8")
+    except UnicodeDecodeError:
+        return
+    documents = iter_json_documents(text)
+    for value in reversed(documents):
+        payloads: list[dict[str, Any]] = []
+        if isinstance(value, dict):
+            payloads.append(value)
+        elif isinstance(value, list):
+            payloads.extend(item for item in value if isinstance(item, dict))
+        for payload in reversed(payloads):
+            if not isinstance(payload.get("usage"), dict):
+                continue
+            _apply_usage_price(event, payload, spec, host)
+            if event.get("cost_known"):
+                return
 
-    The command takes a process lock. One study on a single event loop owns
-    the ledger, including any overlapping requests.
+
+def _record_response(
+    event: dict[str, Any],
+    response: httpx.Response,
+    received: bytearray,
+    spec: dict[str, Any],
+    host: str | None,
+) -> None:
+    # An interrupted read can still have received the entire JSON object.
+    try:
+        payload = load_response_json(received)
+    except (ValueError, RecursionError):
+        payload = None
+    if isinstance(payload, dict):
+        event["ok"] = (
+            event["status"] == response.status_code
+            and response.is_success
+            and accepts_nonstream_completion(payload, response.headers.get("content-type"))
+        )
+        for field in ("id", "provider"):
+            if isinstance(payload.get(field), str):
+                event["upstream_" + field] = payload[field]
+        _apply_usage_price(event, payload, spec, host)
+        return
+    _price_embedded_usage(event, received, spec, host)
+
+
+def _later_journal_line_parses(lines: list[bytes]) -> bool:
+    for line in lines:
+        try:
+            text = line.decode("utf-8").strip()
+        except UnicodeDecodeError:
+            continue
+        if not text:
+            continue
+        try:
+            json.loads(text)
+        except json.JSONDecodeError:
+            continue
+        return True
+    return False
+
+
+def _split_journal(raw: bytes) -> tuple[list[Any], int]:
+    """Parse an intact JSONL prefix. A torn tail is everything after it.
+
+    A bad line that is followed by a valid JSON line is corruption, not a tear,
+    and still raises. The returned length is the prefix to keep.
+    """
+    if not raw:
+        return [], 0
+    lines = raw.splitlines(keepends=True)
+    events: list[Any] = []
+    prefix_len = 0
+    for index, line in enumerate(lines):
+        try:
+            text = line.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            if _later_journal_line_parses(lines[index + 1 :]):
+                raise ValueError("Journal encoding breaks before a later entry") from exc
+            return events, prefix_len
+        if not text.strip():
+            if _later_journal_line_parses(lines[index + 1 :]):
+                raise json.JSONDecodeError("Blank journal line", text, 0)
+            return events, prefix_len
+        try:
+            event = json.loads(text)
+        except json.JSONDecodeError:
+            if _later_journal_line_parses(lines[index + 1 :]):
+                raise
+            return events, prefix_len
+        if not isinstance(event, dict):
+            raise ValueError("Invalid journal event")
+        events.append(event)
+        prefix_len += len(line)
+    return events, prefix_len
+
+
+def _quarantine_torn_tail(path: Path, raw: bytes, prefix_len: int) -> None:
+    """Copy the unreadable suffix aside, then leave the intact prefix in place."""
+    torn = raw[prefix_len:]
+    if not torn:
+        return
+    quarantine = path.with_name(path.name + ".quarantine")
+    digest = hashlib.sha256(torn).hexdigest()
+    record = json.dumps(
+        {
+            "quarantined_at": datetime.now(UTC).isoformat(),
+            "sha256": digest,
+            "text": torn.decode("utf-8", errors="replace"),
+        },
+        allow_nan=False,
+    )
+    quarantine.parent.mkdir(parents=True, exist_ok=True)
+    prior = quarantine.read_text(encoding="utf-8") if quarantine.exists() else ""
+    if f'"sha256": "{digest}"' not in prior:
+        with quarantine.open("a", encoding="utf-8") as stream:
+            stream.write(record + "\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+    temporary = path.with_name(path.name + ".prefix")
+    with temporary.open("wb") as stream:
+        stream.write(raw[:prefix_len])
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(temporary, path)
+
+
+class Budget:
+    """Append-only journal. A torn final line is quarantined, not fatal.
+
+    Unpriced interruptions retain their reservation. A reserve that has no
+    settle when the journal is opened again is closed at that reservation, so
+    a crash between reserve and settle cannot leave an invisible hold. The
+    command takes a process lock. One study on a single event loop owns the
+    ledger, including any overlapping requests.
     """
 
     def __init__(self, path: Path, limit: float, run_limit: float | None = None) -> None:
@@ -174,16 +311,44 @@ class Budget:
         self.entries: dict[str, float] = {}
         self.settled: set[str] = set()
         self.halted = False
+        self._reserve_metadata: dict[str, dict[str, Any]] = {}
         if path.exists():
-            for line in path.read_text(encoding="utf-8").splitlines():
-                event = json.loads(line)
+            raw = path.read_bytes()
+            events, prefix_len = _split_journal(raw)
+            if prefix_len != len(raw):
+                _quarantine_torn_tail(path, raw, prefix_len)
+            for event in events:
                 if event["event"] == "reserve":
                     self.entries[event["id"]] = event["usd"]
+                    self._reserve_metadata[event["id"]] = event
                 elif event["event"] == "settle":
                     self.entries[event["id"]] = event["usd"]
                     self.settled.add(event["id"])
-                    self.halted = self.halted or event.get("reservation_exceeded", False)
+                    self.halted = self.halted or bool(event.get("reservation_exceeded", False))
+            self._settle_orphans()
         self.initial_charged = self.charged
+
+    def _settle_orphans(self) -> None:
+        """Close crash leftovers at the reserved amount. Do not drop the hold."""
+        for ident in list(self.entries):
+            if ident in self.settled:
+                continue
+            source = self._reserve_metadata.get(ident, {})
+            metadata = {
+                key: source[key] for key in ("tier", "model", "calibration_id") if key in source
+            }
+            usd = self.entries[ident]
+            self.append(
+                {
+                    **metadata,
+                    "event": "settle",
+                    "id": ident,
+                    "usd": usd,
+                    "reservation_exceeded": False,
+                    "recovered": "unsettled_reservation",
+                }
+            )
+            self.settled.add(ident)
 
     @property
     def charged(self) -> float:
@@ -244,6 +409,7 @@ class MeteredTransport(httpx.AsyncBaseTransport):
     ) -> None:
         self.upstream, self.budget, self.providers = upstream, budget, providers
         self.calls: list[dict[str, Any]] = []
+        self.calibration_id: str | None = None
         self._attempts: ContextVar[list[dict[str, Any]] | None] = ContextVar(
             "metered_attempts", default=None
         )
@@ -298,9 +464,11 @@ class MeteredTransport(httpx.AsyncBaseTransport):
             )
         # UTF-8 bytes upper bound ordinary tokenizer input, plus generous chat framing.
         # No tools, images or hidden tool calls are permitted in this study.
-        input_bound = len(json.dumps(body["messages"], ensure_ascii=False).encode()) + 1024
-        reserve = 1.10 * (input_bound * spec["input"] + maximum * spec["output"]) / 1e6
-        ident = self.budget.reserve(reserve, {"tier": spec["tier"], "model": spec["model"]})
+        reserve = reservation_usd(body["messages"], maximum, spec)
+        metadata: dict[str, Any] = {"tier": spec["tier"], "model": spec["model"]}
+        if self.calibration_id is not None:
+            metadata["calibration_id"] = self.calibration_id
+        ident = self.budget.reserve(reserve, metadata)
         start = time.perf_counter()
         event: dict[str, Any] = {
             "id": ident,
@@ -314,6 +482,8 @@ class MeteredTransport(httpx.AsyncBaseTransport):
             "started_at": datetime.now(UTC).isoformat(),
             "provider_controls": body.get("provider"),
         }
+        if self.calibration_id is not None:
+            event["calibration_id"] = self.calibration_id
         response = None
         received = bytearray()
         attempts = self._attempts.get()
@@ -354,6 +524,12 @@ class MeteredTransport(httpx.AsyncBaseTransport):
                     if event["status"] != response.status_code:
                         event["http_status"] = response.status_code
                     _record_response(event, response, received, spec, host)
+                    # A refusal with no billable usage must not hold the ceiling.
+                    # Keeping it can make the strong fallback's reserve exceed the cap.
+                    if event["status"] == 429 and not event["cost_known"]:
+                        event["cost_usd"] = 0.0
+                        event["cost_known"] = True
+                        event["cost_basis"] = "rate_limit_without_usage"
             finally:
                 event["latency_ms"] = 1000 * (time.perf_counter() - start)
                 self.calls.append(event)

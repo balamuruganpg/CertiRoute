@@ -4,12 +4,38 @@ import hashlib
 import json
 import re
 import unicodedata
+from functools import lru_cache
+from inspect import getsource
+from types import CodeType
 
 from certiroute.config import GatewayConfig
 
 
 def content_hash(value: object) -> str:
     payload = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def implementation_digest(function: object) -> str:
+    """Digest the live function. The cache key is its code object, not the function."""
+    code = getattr(function, "__code__", None)
+    if not isinstance(code, CodeType):
+        raise ValueError("Cannot identify the implementation.")
+    return _implementation_digest(code)
+
+
+@lru_cache(maxsize=8)
+def _implementation_digest(code: CodeType) -> str:
+    try:
+        source = getsource(code)
+    except (OSError, TypeError) as exc:
+        raise ValueError("Cannot identify the implementation.") from exc
+    payload = json.dumps(
+        {"bytecode": code.co_code.hex(), "source": source},
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    )
     return hashlib.sha256(payload.encode()).hexdigest()
 
 
