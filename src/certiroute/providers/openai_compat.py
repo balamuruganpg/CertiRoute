@@ -143,9 +143,7 @@ def _is_stream_payload(payload: object, *, started: bool = False) -> bool:
             delta = choice["delta"]
             if not isinstance(delta, dict) or delta.keys() - {"role", "content"}:
                 return False
-            if not delta and not (
-                started and choice.get("finish_reason") in _TEXT_FINISH_REASONS
-            ):
+            if not delta and not (started and choice.get("finish_reason") in _TEXT_FINISH_REASONS):
                 return False
             if "role" in delta and delta["role"] != "assistant":
                 return False
@@ -261,9 +259,7 @@ class OpenAICompatProvider:
                         status_code=status if status in (400, 422, 429) else 502,
                     )
                 if request.get("stream"):
-                    if not response.headers.get("content-type", "").startswith(
-                        "text/event-stream"
-                    ):
+                    if not response.headers.get("content-type", "").startswith("text/event-stream"):
                         raise ProviderError("Upstream did not return an SSE stream.")
                     iterator = response.aiter_bytes()
                     # Fail upward before committing downstream headers/bytes.
@@ -281,9 +277,7 @@ class OpenAICompatProvider:
                         raise ProviderError(
                             "Upstream returned an invalid chat completion."
                         ) from exc
-                    if not accepts_nonstream_completion(
-                        data, response.headers.get("content-type")
-                    ):
+                    if not accepts_nonstream_completion(data, response.headers.get("content-type")):
                         raise ProviderError("Upstream returned an invalid chat completion.")
                     await response.aclose()
                     return cast(dict[str, object], data)

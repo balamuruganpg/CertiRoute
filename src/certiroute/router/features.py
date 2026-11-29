@@ -58,6 +58,4 @@ def _extractor_digest_for_code(code: CodeType) -> str:
         source = getsource(code)
     except (OSError, TypeError) as exc:
         raise ValueError("Cannot identify the feature extractor implementation.") from exc
-    return content_hash(
-        {"names": FEATURE_NAMES, "source": source, "bytecode": code.co_code.hex()}
-    )
+    return content_hash({"names": FEATURE_NAMES, "source": source, "bytecode": code.co_code.hex()})

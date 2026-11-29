@@ -465,6 +465,7 @@ def test_tool_call_payloads_do_not_commit_on_the_cheap_tier(tmp_path, monkeypatc
     }
     later_chunk = b"data: " + json.dumps(later).encode() + b"\n\n"
     hello = b'data: {"choices":[{"delta":{"content":"Hello"}}]}\n\n'
+
     def check(name: str, stream: bool, cheap_body: list[bytes] | dict[str, object]) -> None:
         calls: list[str] = []
 
@@ -481,9 +482,7 @@ def test_tool_call_payloads_do_not_commit_on_the_cheap_tier(tmp_path, monkeypatc
                 return httpx.Response(
                     200,
                     json={
-                        "choices": [
-                            {"message": {"role": "assistant", "content": "from strong-v1"}}
-                        ]
+                        "choices": [{"message": {"role": "assistant", "content": "from strong-v1"}}]
                     },
                 )
             if stream:
@@ -572,9 +571,7 @@ def test_restart_settles_open_reservations_and_quarantines_torn_tail(tmp_path):
 
     corrupt = tmp_path / "corrupt.jsonl"
     kept = json.dumps({"event": "reserve", "id": "kept", "usd": 0.01})
-    later = json.dumps(
-        {"event": "settle", "id": "kept", "usd": 0.01, "reservation_exceeded": True}
-    )
+    later = json.dumps({"event": "settle", "id": "kept", "usd": 0.01, "reservation_exceeded": True})
     corrupt.write_text(kept + "\n" + '{"event": "settle", "usd": ' + "\n" + later + "\n")
     with pytest.raises((json.JSONDecodeError, ValueError)):
         Budget(corrupt, 0.10)
