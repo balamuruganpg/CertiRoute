@@ -1,11 +1,8 @@
 """Small local prompt features; never uses outputs, labels or provider calls."""
 
 from collections.abc import Callable
-from functools import lru_cache
-from inspect import getsource
-from types import CodeType
 
-from certiroute.provenance import content_hash
+from certiroute.provenance import digest_function
 
 FEATURE_NAMES = (
     "characters",
@@ -18,44 +15,65 @@ FEATURE_NAMES = (
 )
 
 
-def extract_features(request: dict[str, object]) -> list[float]:
-    messages = request.get("messages")
-    if not isinstance(messages, list) or not messages:
-        raise ValueError("Expected a nonempty messages list.")
-    texts = []
-    for message in messages:
-        if not isinstance(message, dict) or not isinstance(message.get("content"), str):
-            raise ValueError("Features require text-only messages.")
-        texts.append(message["content"])
-    length = sum(map(len, texts))
+def extract_features(
+    request: dict[str, object],
+    *,
+    _sum: Callable[..., object] = sum,
+    _map: Callable[..., object] = map,
+    _len: Callable[..., int] = len,
+    _isinstance: Callable[..., bool] = isinstance,
+    _float: Callable[..., float] = float,
+    _max: Callable[..., object] = max,
+    _chr: Callable[[int], str] = chr,
+    _list: type[list[object]] = list,
+    _dict: type[dict[object, object]] = dict,
+    _str: type[str] = str,
+    _error: type[ValueError] = ValueError,
+) -> list[float]:
+    """Count the live prompt.
+
+    Arithmetic and type checks are default arguments, bound when this function
+    was defined. A later assignment to ``sum`` or ``len`` on this module, or
+    on ``builtins``, is not what the call runs.
+    """
+    raw_messages = request.get("messages")
+    if not _isinstance(raw_messages, _list) or not raw_messages:
+        raise _error("Expected a nonempty messages list.")
+    texts: list[str] = []
+    # The bound checkers are what actually run. mypy does not treat them as
+    # isinstance, so the ignores below are the narrowing it will not do itself.
+    for message in raw_messages:  # type: ignore[attr-defined]
+        if not _isinstance(message, _dict):
+            raise _error("Features require text-only messages.")
+        content = message.get("content")
+        if not _isinstance(content, _str):
+            raise _error("Features require text-only messages.")
+        texts.append(content)
+    length = _sum(_map(_len, texts))
     text = "\n".join(texts)
+    digits = _sum(character.isdigit() for character in text)
+    markers = _sum(text.count(marker) for marker in (_chr(96) * 3, "def ", "class ", "import "))
+    lines = _sum(item.count("\n") + 1 for item in texts)
     return [
-        float(length),
-        float(len(text.split())),
-        sum(c.isdigit() for c in text) / max(length, 1),
-        float(text.count("+")),
-        float(text.count("*")),
-        float(sum(text.count(marker) for marker in (chr(96) * 3, "def ", "class ", "import "))),
-        float(sum(t.count("\n") + 1 for t in texts)),
+        _float(length),
+        _float(_len(text.split())),
+        digits / _max(length, 1),  # type: ignore[operator]
+        _float(text.count("+")),
+        _float(text.count("*")),
+        _float(markers),
+        _float(lines),
     ]
 
 
 def extractor_digest(extractor: Callable[[dict[str, object]], list[float]]) -> str:
-    """Bind the feature schema to the live extractor, not a startup snapshot.
+    """Bind the feature schema to the live extractor and its bound callables.
 
-    The cache key is the code object. Assigning ``__code__`` after the first
-    call misses that entry and hashes the bytecode that will actually run.
+    The cache key is the code object plus those bindings. Assigning ``__code__``
+    or replacing a default misses the warm entry and is hashed again. Renaming
+    a global in ``co_names`` changes the digest, so the stored certificate misses.
     """
-    code = getattr(extractor, "__code__", None)
-    if not isinstance(code, CodeType):
-        raise ValueError("Cannot identify the feature extractor implementation.")
-    return _extractor_digest_for_code(code)
-
-
-@lru_cache(maxsize=4)
-def _extractor_digest_for_code(code: CodeType) -> str:
-    try:
-        source = getsource(code)
-    except (OSError, TypeError) as exc:
-        raise ValueError("Cannot identify the feature extractor implementation.") from exc
-    return content_hash({"names": FEATURE_NAMES, "source": source, "bytecode": code.co_code.hex()})
+    return digest_function(
+        extractor,
+        "feature extractor implementation",
+        {"schema": list(FEATURE_NAMES)},
+    )

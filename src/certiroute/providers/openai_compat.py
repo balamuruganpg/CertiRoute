@@ -40,11 +40,42 @@ def load_response_json(text: str | bytes | bytearray) -> object:
     )
 
 
+def _sse_data_payloads(text: str) -> list[str]:
+    """Join ``data:`` lines the way an SSE client assembles one event.
+
+    A usage object split across two ``data:`` lines is one JSON value. A blank
+    line ends the event, so the next ``data:`` line is a separate value.
+    """
+    payloads: list[str] = []
+    data_lines: list[str] = []
+
+    def finish() -> None:
+        nonlocal data_lines
+        if data_lines:
+            payloads.append("\n".join(data_lines))
+        data_lines = []
+
+    for line in text.splitlines():
+        if line == "":
+            finish()
+            continue
+        if line.startswith(":"):
+            continue
+        field, separator, value = line.partition(":")
+        if separator and field == "data":
+            if value.startswith(" "):
+                value = value[1:]
+            data_lines.append(value)
+    finish()
+    return payloads
+
+
 def iter_json_documents(text: str) -> list[object]:
     """Complete JSON values in a body that is not one JSON document.
 
-    SSE ``data:`` lines and concatenated objects are included. A truncated
-    value is skipped; this does not guess a number that was cut off.
+    SSE events are included with their ``data:`` lines joined. Concatenated
+    objects are included. A truncated value is skipped; this does not guess a
+    number that was cut off.
     """
     decoder = json.JSONDecoder(
         parse_float=_reject_nonfinite_float,
@@ -67,29 +98,59 @@ def iter_json_documents(text: str) -> list[object]:
             found.append(value)
             index = end
 
+    def take(fragment: str) -> None:
+        if not fragment or fragment == "[DONE]":
+            return
+        try:
+            found.append(decoder.decode(fragment))
+        except JSONDecodeError:
+            absorb(fragment)
+
     stripped = text.strip()
     if stripped:
-        try:
-            found.append(decoder.decode(stripped))
-        except JSONDecodeError:
-            absorb(stripped)
+        take(stripped)
     for line in text.splitlines():
         data = line.strip()
         if not data.startswith("data:"):
             continue
-        data = data[5:].strip()
-        if not data or data == "[DONE]":
-            continue
-        try:
-            found.append(decoder.decode(data))
-        except JSONDecodeError:
-            absorb(data)
+        take(data[5:].strip())
+    for payload in _sse_data_payloads(text):
+        take(payload)
     return found
 
 
 _TOOL_FINISH_REASONS = frozenset({"tool_calls", "function_call"})
+_TOOL_KEYS = frozenset({"tool_calls", "function_call"})
 _TEXT_FINISH_REASONS = frozenset({"stop", "length", "content_filter"})
 _MESSAGE_KEYS = frozenset({"role", "content"})
+
+
+def _contains_tool_call(value: object) -> bool:
+    """True when a tool-call field sits anywhere a client would parse as JSON.
+
+    String values are not walked, so the word ``tool_calls`` inside assistant
+    text is still a text completion. A choice-level field beside a clean
+    message or delta is not.
+    """
+    if isinstance(value, dict):
+        if _TOOL_KEYS.intersection(value):
+            return True
+        return any(_contains_tool_call(item) for item in value.values())
+    if isinstance(value, list):
+        return any(_contains_tool_call(item) for item in value)
+    return False
+
+
+def _comment_carries_tool_call(line: str) -> bool:
+    """True when an SSE comment line itself parses as a tool-call payload."""
+    comment = line[1:].lstrip()
+    if not comment or comment[0] not in "{[":
+        return False
+    try:
+        payload = load_response_json(comment)
+    except JSONDecodeError:
+        return False
+    return _contains_tool_call(payload)
 
 
 def _message_text(choice: object) -> bool:
@@ -109,6 +170,8 @@ def _message_text(choice: object) -> bool:
 def _is_completion(data: object) -> bool:
     """A non-stream completion is text content and not an error object beside it."""
     if not isinstance(data, dict) or ("error" in data and data["error"] is not None):
+        return False
+    if _contains_tool_call(data):
         return False
     choices = data.get("choices")
     if not isinstance(choices, list) or not choices:
@@ -130,6 +193,8 @@ def accepts_nonstream_completion(payload: object, content_type: str | None = Non
 def _is_stream_payload(payload: object, *, started: bool = False) -> bool:
     """Accept text messages and text or assistant-role deltas without errors."""
     if not isinstance(payload, dict) or ("error" in payload and payload["error"] is not None):
+        return False
+    if _contains_tool_call(payload):
         return False
     choices = payload.get("choices")
     if not isinstance(choices, list) or not choices:
@@ -206,6 +271,8 @@ def _chunk_is_completion_start(chunk: bytes) -> bool:
             continue
         open_event = True
         if line.startswith(":"):
+            if _comment_carries_tool_call(line):
+                return False
             continue
         field, separator, value = line.partition(":")
         if not separator:

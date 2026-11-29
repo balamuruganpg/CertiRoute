@@ -1,5 +1,56 @@
 # Changelog
 
+## Round 6
+
+The feature extractor and the collision hash no longer look up `sum`, `len`,
+`map`, `json.dumps`, `hashlib.sha256`, or the hex reader by name when they
+run. Those callables are default arguments, captured when the function was
+defined. Assigning `features.sum`, `features.len`, `json.dumps`,
+`hashlib.sha256`, or `provenance._hex_from` after import leaves the live
+vector and the live lookup on the captured objects, so a long prompt stays
+out of the cheap tier and a feature twin stays `feature_collision`. The
+certificate now also hashes `co_names`, nested code names, constants,
+free variables, and the fingerprint of those defaults. Replacing `__code__`
+with a renamed global, or replacing the defaults themselves, misses the warm
+digest cache and fails the certificate (`routing_unavailable`, strong). A
+subnormal threshold and a swapped code object still fail closed the way round
+5 describes.
+
+A complete HTTP 429 body followed by `httpx.ReadError` is settled as that
+refusal. If the body has no priceable usage, the hold is released
+(`cost_basis: rate_limit_without_usage`) and the strong fallback can reserve.
+A 429 body that parses and carries usage is priced as before. A truncated
+body stays `transport_error` with `http_status` 429 and keeps the reservation.
+Timeouts, cancellations, other transport errors, and HTTP 200 with missing
+usage still keep the reservation.
+
+Cheap responses are text only, including a tool call that sits beside a clean
+delta or message. A choice-level `tool_calls` or `function_call`, a `message`
+tool call next to a text delta, and a delta tool call next to a clean message
+fall back to strong before any client byte. An SSE comment that parses as a
+tool-call payload does too. A `: keep-alive` comment does not. Assistant text
+that merely contains the word `tool_calls` is still text.
+
+Opening a budget journal no longer lets the last JSON object for an id replace
+the charged amount with a smaller one. A later reserve cannot zero a settled
+id. A later settle cannot undercut a settle that was not an orphan recovery;
+if it is larger, the charge rises. An orphan-recovery settle
+(`recovered: unsettled_reservation`) can still be replaced by a later actual
+settlement, including a lower one. That is the process which still held the
+reservation recording the real cost after another open closed the orphan. A
+crafted file that marks a real settlement as an orphan recovery can still be
+followed by a lower settle; the loader does not have another way to tell that
+line from the one `_settle_orphans` writes. A non-numeric `usd` (`string`,
+`null`, array), a boolean, a negative, or a non-finite number is ignored and
+is not copied into a new settle line, so the rest of the file still opens and
+`charged` stays a sum of real dollars. A missing `id` still raises, and the
+file is left untouched.
+
+A finished HTTP 429 whose usage object is split across SSE `data:` lines is
+priced from the joined event, the same way the stream checker joins `data:`
+lines. The attempt settles at that usage instead of the zero used when no
+usage object was found.
+
 ## Round 5
 
 The serving certificate now follows the live feature extractor and the live collision

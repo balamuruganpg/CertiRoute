@@ -230,15 +230,24 @@ from CI. Large per-draw logs are regenerated locally; saved reports retain check
 ## Safeguards
 
 Certificates bind the running feature extractor and the collision-map hash.
-A subnormal CRC threshold does not certify cheap
-routing. Cheap responses that carry tool calls fall back before any client byte,
-including a tool call that arrives after the first text frame. The study ledger
-settles a reserve that is still open after a restart at the reserved amount, and a
-torn final journal line is quarantined beside the file so the intact prefix still
-loads. An HTTP 429 with no priced usage settles at zero, which leaves room for the
-strong fallback; timeouts, cancellations, transport errors, and successful responses
-with missing usage keep the reservation. Replacing an artifact file does not retarget
-a process that has already loaded one.
+Those functions call the `sum`, `len`, `json.dumps`, `hashlib.sha256`, and
+hex-reader objects captured when the process loaded them, so assigning those
+names afterward does not change a feature vector or a collision lookup. Replacing
+the code object's names or those captured callables fails the certificate.
+A subnormal CRC threshold does not certify cheap routing. Cheap responses that
+carry tool calls fall back before any client byte, including a tool call beside
+a text delta or message and a tool call that arrives after the first text frame.
+The study ledger settles a reserve that is still open after a restart at the
+reserved amount. A later line cannot lower a charge that was settled for real;
+an orphan-recovery line can still be replaced by the actual cost. A non-numeric
+`usd` does not make the file unreadable. A torn final journal line
+is quarantined beside the file so the intact prefix still loads. An HTTP 429
+with no priced usage settles at zero, including when that body arrived whole
+and the read then reset, which leaves room for the strong fallback. A 429 whose
+usage is split across SSE data lines settles at that usage. Timeouts,
+cancellations, truncated bodies, other transport errors, and successful
+responses with missing usage keep the reservation. Replacing an artifact file
+does not retarget a process that has already loaded one.
 
 ## Limitations and next evidence
 

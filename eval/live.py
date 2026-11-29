@@ -182,6 +182,17 @@ def _price_embedded_usage(
                 return
 
 
+def _complete_json_document(received: bytes | bytearray) -> bool:
+    """True when the buffer is one whole JSON value, not a cut-off prefix."""
+    if not bytes(received).strip():
+        return False
+    try:
+        load_response_json(received)
+    except (ValueError, RecursionError, UnicodeDecodeError):
+        return False
+    return True
+
+
 def _record_response(
     event: dict[str, Any],
     response: httpx.Response,
@@ -259,6 +270,18 @@ def _split_journal(raw: bytes) -> tuple[list[Any], int]:
     return events, prefix_len
 
 
+_ORPHAN_RECOVERY = "unsettled_reservation"
+
+
+def _journal_usd(value: object) -> float | None:
+    """Finite, non-negative dollars. Booleans and other JSON types are not amounts."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if not math.isfinite(value) or value < 0:
+        return None
+    return float(value)
+
+
 def _quarantine_torn_tail(path: Path, raw: bytes, prefix_len: int) -> None:
     """Copy the unreadable suffix aside, then leave the intact prefix in place."""
     torn = raw[prefix_len:]
@@ -294,9 +317,13 @@ class Budget:
 
     Unpriced interruptions retain their reservation. A reserve that has no
     settle when the journal is opened again is closed at that reservation, so
-    a crash between reserve and settle cannot leave an invisible hold. The
-    command takes a process lock. One study on a single event loop owns the
-    ledger, including any overlapping requests.
+    a crash between reserve and settle cannot leave an invisible hold. A later
+    line cannot lower a charge that is already settled. An orphan-recovery
+    settle can be replaced by a later actual settlement from the process that
+    still held the id. Non-numeric, boolean, and negative amounts are ignored
+    and are not written back, so one bad ``usd`` does not make the file
+    unreadable. The command takes a process lock. One study on a single event
+    loop owns the ledger, including any overlapping requests.
     """
 
     def __init__(self, path: Path, limit: float, run_limit: float | None = None) -> None:
@@ -312,21 +339,68 @@ class Budget:
         self.settled: set[str] = set()
         self.halted = False
         self._reserve_metadata: dict[str, dict[str, Any]] = {}
+        self._settle_event: dict[str, dict[str, Any]] = {}
         if path.exists():
             raw = path.read_bytes()
             events, prefix_len = _split_journal(raw)
             if prefix_len != len(raw):
                 _quarantine_torn_tail(path, raw, prefix_len)
             for event in events:
-                if event["event"] == "reserve":
-                    self.entries[event["id"]] = event["usd"]
-                    self._reserve_metadata[event["id"]] = event
-                elif event["event"] == "settle":
-                    self.entries[event["id"]] = event["usd"]
-                    self.settled.add(event["id"])
-                    self.halted = self.halted or bool(event.get("reservation_exceeded", False))
+                kind = event["event"]
+                if kind not in ("reserve", "settle"):
+                    continue
+                ident = event["id"]
+                if "usd" not in event:
+                    raise KeyError("usd")
+                usd = _journal_usd(event["usd"])
+                if usd is None:
+                    continue
+                if kind == "reserve":
+                    self._note_reserve(ident, usd, event)
+                else:
+                    self._note_settle(ident, usd, event)
             self._settle_orphans()
         self.initial_charged = self.charged
+
+    def _note_reserve(self, ident: str, usd: float, event: dict[str, Any]) -> None:
+        """Record a hold. A later line cannot replace a settled charge with less."""
+        if usd <= 0:
+            return
+        if ident in self.settled:
+            if usd > self.entries[ident]:
+                self.entries[ident] = usd
+            return
+        current = self.entries.get(ident)
+        if current is None or usd > current:
+            self.entries[ident] = usd
+            self._reserve_metadata[ident] = event
+
+    def _commit_settle(self, ident: str, usd: float, event: dict[str, Any]) -> None:
+        self.entries[ident] = usd
+        self.settled.add(ident)
+        self.halted = self.halted or bool(event.get("reservation_exceeded", False))
+        self._settle_event[ident] = event
+
+    def _note_settle(self, ident: str, usd: float, event: dict[str, Any]) -> None:
+        """Apply the first settlement. Do not let a later object lower it.
+
+        The exception is an orphan-recovery line: the process that still held
+        the reservation may append the actual cost afterward, and that cost
+        can be lower than the hold, including zero.
+        """
+        previous = self._settle_event.get(ident)
+        if previous is None:
+            self._commit_settle(ident, usd, event)
+            return
+        recovered = previous.get("recovered") == _ORPHAN_RECOVERY
+        actual = event.get("recovered") != _ORPHAN_RECOVERY
+        if recovered and actual:
+            self._commit_settle(ident, usd, event)
+            return
+        if usd > self.entries[ident]:
+            self.entries[ident] = usd
+            self.halted = self.halted or bool(event.get("reservation_exceeded", False))
+            self._settle_event[ident] = event
 
     def _settle_orphans(self) -> None:
         """Close crash leftovers at the reserved amount. Do not drop the hold."""
@@ -338,17 +412,17 @@ class Budget:
                 key: source[key] for key in ("tier", "model", "calibration_id") if key in source
             }
             usd = self.entries[ident]
-            self.append(
-                {
-                    **metadata,
-                    "event": "settle",
-                    "id": ident,
-                    "usd": usd,
-                    "reservation_exceeded": False,
-                    "recovered": "unsettled_reservation",
-                }
-            )
+            event = {
+                **metadata,
+                "event": "settle",
+                "id": ident,
+                "usd": usd,
+                "reservation_exceeded": False,
+                "recovered": _ORPHAN_RECOVERY,
+            }
+            self.append(event)
             self.settled.add(ident)
+            self._settle_event[ident] = event
 
     @property
     def charged(self) -> float:
@@ -487,6 +561,7 @@ class MeteredTransport(httpx.AsyncBaseTransport):
         response = None
         received = bytearray()
         attempts = self._attempts.get()
+        read_reset = False
         try:
             response = await self.upstream.handle_async_request(request)
             # Allowlist numeric Retry-After only. Never persist raw response headers.
@@ -518,12 +593,25 @@ class MeteredTransport(httpx.AsyncBaseTransport):
         except (httpx.TimeoutException, TimeoutError):
             event["status"] = "timeout"
             raise
+        except httpx.ReadError:
+            read_reset = True
+            raise
         finally:
             try:
                 if response is not None:
                     if event["status"] != response.status_code:
                         event["http_status"] = response.status_code
                     _record_response(event, response, received, spec, host)
+                    # A finished refusal body followed by a read reset is still
+                    # that refusal. A cut-off body stays a transport error and
+                    # keeps the reservation. Timeouts are unchanged.
+                    if (
+                        read_reset
+                        and response.status_code == 429
+                        and not event["cost_known"]
+                        and _complete_json_document(received)
+                    ):
+                        event["status"] = 429
                     # A refusal with no billable usage must not hold the ceiling.
                     # Keeping it can make the strong fallback's reserve exceed the cap.
                     if event["status"] == 429 and not event["cost_known"]:
