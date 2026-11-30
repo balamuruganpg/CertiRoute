@@ -1,5 +1,13 @@
 # Changelog
 
+## Round 7
+
+Budget journal replay skips JSON objects with a missing or unrecognized `event`,
+a missing, blank, or non-string `id`, or a missing or invalid `usd`. Valid entries
+around a skipped line still contribute to the total. A settlement is applied
+only after a valid reserve for the same id, so a settlement without a prior
+reserve cannot add a charge or halt the budget. Skipped lines stay in the journal.
+
 ## Round 6
 
 The feature extractor and the collision hash no longer look up `sum`, `len`,

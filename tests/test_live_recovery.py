@@ -80,6 +80,52 @@ def test_retry_header_logged_as_safe_number_only(tmp_path, header, expected):
     asyncio.run(run())
 
 
+def test_journal_replay_skips_missing_and_invalid_fields(tmp_path):
+    path = tmp_path / "budget.jsonl"
+    rows = [
+        {"event": "reserve", "id": "before", "usd": 0.5},
+        {"id": "missing-event", "usd": 1},
+        {"event": "settle", "id": "before", "usd": 0.25},
+        {"event": "reserve", "usd": 1},
+        {"event": ["reserve"], "id": "invalid-event", "usd": 1},
+        {"event": "reserve", "id": ["invalid-id"], "usd": 1},
+        {"event": "reserve", "id": 42, "usd": 1},
+        {"event": "reserve", "id": " ", "usd": 1},
+        {"event": "reserve", "id": "missing-amount"},
+        {"event": "reserve", "id": "after", "usd": 1},
+        {"event": "settle", "id": "after", "usd": 0.5},
+    ]
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    original = path.read_bytes()
+
+    budget = Budget(path, 2.0)
+
+    assert budget.entries == {"before": 0.25, "after": 0.5}
+    assert budget.settled == {"before", "after"}
+    assert budget.charged == budget.initial_charged == 0.75
+    assert path.read_bytes() == original
+
+
+def test_journal_replay_ignores_settlements_without_prior_reserve(tmp_path):
+    path = tmp_path / "budget.jsonl"
+    rows = [
+        {"event": "settle", "id": "unreserved", "usd": 0.5, "reservation_exceeded": True},
+        {"event": "settle", "id": "reserved-later", "usd": 0.75},
+        {"event": "reserve", "id": "reserved-later", "usd": 0.5},
+        {"event": "settle", "id": "reserved-later", "usd": 0.25},
+    ]
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    original = path.read_bytes()
+
+    budget = Budget(path, 2.0)
+
+    assert budget.entries == {"reserved-later": 0.25}
+    assert budget.settled == {"reserved-later"}
+    assert budget.charged == budget.initial_charged == 0.25
+    assert budget.halted is False
+    assert path.read_bytes() == original
+
+
 def checkpoint(tmp_path):
     budget = Budget(tmp_path / "journal", 1)
     ident = budget.reserve(0.01, {})

@@ -320,10 +320,10 @@ class Budget:
     a crash between reserve and settle cannot leave an invisible hold. A later
     line cannot lower a charge that is already settled. An orphan-recovery
     settle can be replaced by a later actual settlement from the process that
-    still held the id. Non-numeric, boolean, and negative amounts are ignored
-    and are not written back, so one bad ``usd`` does not make the file
-    unreadable. The command takes a process lock. One study on a single event
-    loop owns the ledger, including any overlapping requests.
+    still held the id. On replay, skip objects with missing or invalid
+    event kinds, ids, or amounts, and settlements without a prior reserve.
+    The command takes a process lock. One study on a single event loop owns
+    the ledger, including any overlapping requests.
     """
 
     def __init__(self, path: Path, limit: float, run_limit: float | None = None) -> None:
@@ -346,18 +346,18 @@ class Budget:
             if prefix_len != len(raw):
                 _quarantine_torn_tail(path, raw, prefix_len)
             for event in events:
-                kind = event["event"]
+                kind = event.get("event")
                 if kind not in ("reserve", "settle"):
                     continue
-                ident = event["id"]
-                if "usd" not in event:
-                    raise KeyError("usd")
-                usd = _journal_usd(event["usd"])
+                ident = event.get("id")
+                if not isinstance(ident, str) or not ident.strip():
+                    continue
+                usd = _journal_usd(event.get("usd"))
                 if usd is None:
                     continue
                 if kind == "reserve":
                     self._note_reserve(ident, usd, event)
-                else:
+                elif ident in self.entries:
                     self._note_settle(ident, usd, event)
             self._settle_orphans()
         self.initial_charged = self.charged

@@ -633,8 +633,7 @@ def test_journal_reload_keeps_the_cap_and_skips_a_bad_amount(tmp_path):
     missing = tmp_path / "missing.jsonl"
     missing.write_text('{"event": "reserve", "usd": 0.1}\n', encoding="utf-8")
     raw = missing.read_bytes()
-    with pytest.raises(KeyError):
-        Budget(missing, 2.5)
+    assert Budget(missing, 2.5).charged == 0
     assert missing.read_bytes() == raw
 
     live = tmp_path / "live.jsonl"
