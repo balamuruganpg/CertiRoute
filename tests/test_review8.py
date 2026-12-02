@@ -1,0 +1,337 @@
+"""Round-8 regressions for journal recovery and live metering."""
+
+import asyncio
+import json
+import math
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+from test_review6 import AUTH, STRONG_PRICES, _length_gateway
+
+from certiroute.gateway.app import create_app
+from eval.live import Budget, MeteredTransport, summarize_calls
+
+MESSAGES = [{"role": "user", "content": "Hi"}]
+CHEAP_PRICES = {"input": 0.075, "cached_input": 0.0375, "output": 0.30}
+CHEAP_HOLD = 0.0001718475
+STRONG_HOLD = 0.002160125
+REFUSAL = b'data: {"error":{"message":"rate limited"}}\n\ndata: [DONE]\r\n\r\n'
+
+
+def _row(kind, ident, usd, **metadata):
+    return json.dumps({"event": kind, "id": ident, "usd": usd, **metadata}).encode() + b"\n"
+
+
+@pytest.mark.parametrize("settled", [False, True])
+def test_append_preserves_unterminated_final_row(tmp_path, settled):
+    path = tmp_path / "budget.jsonl"
+    path.write_bytes(_row("reserve", "a", 0.5) + _row("settle", "a", 0.25).rstrip(b"\n"))
+    budget = Budget(path, 1)
+    assert budget.charged == 0.25
+    ident = budget.reserve(0.75, {})
+    if settled:
+        budget.settle(ident, 0.75, {})
+    recovered = Budget(path, 1)
+    assert recovered.charged == budget.charged == 1
+    rows = [json.loads(row) for row in path.read_bytes().splitlines()]
+    assert [row["event"] for row in rows if row["id"] == ident] == ["reserve", "settle"]
+    with pytest.raises(ValueError, match="exhausted"):
+        recovered.reserve(0.125, {})
+
+
+@pytest.mark.parametrize("amount", [str(10**309), "9" * 4301, "1e309"], ids=["int", "long", "exp"])
+def test_replay_skips_unrepresentable_amounts_and_keeps_neighbours(tmp_path, amount):
+    path = tmp_path / "budget.jsonl"
+    raw = (
+        _row("reserve", "a", 0.5)
+        + _row("settle", "a", 0.25)
+        + b'{"event":"reserve","id":"x","usd":'
+        + amount.encode()
+        + b"}\n"
+        + _row("reserve", "b", 0.375)
+        + _row("settle", "b", 0.125)
+    )
+    path.write_bytes(raw)
+    budget = Budget(path, 2.5)
+    assert budget.charged == 0.375
+    assert set(budget.entries) == {"a", "b"}
+    assert path.read_bytes() == raw
+
+
+def test_replay_preserves_over_cap_state_when_holds_overflow_sum(tmp_path):
+    path = tmp_path / "budget.jsonl"
+    path.write_bytes(_row("reserve", "a", 1e308) + _row("reserve", "b", 1e308))
+    budget = Budget(path, 2.5)
+    assert budget.charged == math.inf
+    assert budget.entries == {"a": 1e308, "b": 1e308}
+    assert budget.settled == {"a", "b"}
+    recovered = path.read_bytes()
+    assert len(recovered.splitlines()) == 4
+    reopened = Budget(path, 2.5)
+    assert reopened.charged == math.inf
+    assert path.read_bytes() == recovered
+    with pytest.raises(ValueError, match="exhausted"):
+        reopened.reserve(0.125, {})
+
+
+@pytest.mark.parametrize("kind", ["reserve", "settle"])
+def test_writer_rejects_boolean_amounts(tmp_path, kind):
+    path = tmp_path / "budget.jsonl"
+    budget = Budget(path, 2.5)
+    if kind == "reserve":
+        with pytest.raises(ValueError, match="Invalid reservation"):
+            budget.reserve(True, {})
+        assert budget.charged == 0
+        assert not path.exists()
+    else:
+        ident = budget.reserve(1.25, {})
+        raw = path.read_bytes()
+        with pytest.raises(ValueError, match="Invalid settlement"):
+            budget.settle(ident, True, {})
+        assert budget.charged == 1.25
+        assert ident not in budget.settled
+        assert path.read_bytes() == raw
+        assert Budget(path, 2.5).charged == 1.25
+
+
+@pytest.mark.parametrize(
+    "hold,cost,flag,halted",
+    [
+        (0.5, 0.25, {"reservation_exceeded": flag}, False)
+        for flag in ("false", 1, {"bad": False}, True)
+    ]
+    + [
+        (0.25, 0.75, {"reservation_exceeded": False}, True),
+        (0.25, 0.75, {}, True),
+        (0.25, 0.75, {"reservation_exceeded": True}, True),
+    ],
+)
+def test_replay_derives_first_settlement_halt_from_hold(tmp_path, hold, cost, flag, halted):
+    path = tmp_path / "budget.jsonl"
+    path.write_bytes(_row("reserve", "a", hold) + _row("settle", "a", cost, **flag))
+    budget = Budget(path, 1)
+    assert budget.charged == cost
+    assert budget.halted is halted
+    if halted:
+        with pytest.raises(ValueError, match="halted"):
+            budget.reserve(0.125, {})
+    else:
+        budget.reserve(0.125, {})
+        assert budget.charged == 0.375
+
+
+@pytest.mark.parametrize("flag,halted", [("false", False), (True, True)])
+def test_higher_duplicate_settlement_requires_boolean_halt_flag(tmp_path, flag, halted):
+    path = tmp_path / "budget.jsonl"
+    path.write_bytes(
+        _row("reserve", "a", 0.5)
+        + _row("settle", "a", 0.25)
+        + _row("settle", "a", 0.375, reservation_exceeded=flag)
+    )
+    budget = Budget(path, 1)
+    assert budget.charged == 0.375
+    assert budget.halted is halted
+
+
+class _Body(httpx.AsyncByteStream):
+    def __init__(self, chunks, reset):
+        self.chunks = chunks
+        self.reset = reset
+
+    async def __aiter__(self):
+        for chunk in self.chunks:
+            yield chunk
+        if self.reset:
+            raise httpx.ReadError("reset")
+
+    async def aclose(self):
+        pass
+
+
+def _sse_429(chunks, reset):
+    return httpx.Response(
+        429,
+        headers={
+            "Content-Type": "text/event-stream",
+            "Content-Length": str(sum(map(len, chunks))),
+        },
+        stream=_Body(chunks, reset),
+    )
+
+
+def _run_meter(path, response, host="cheap.test", reset=False):
+    if host == "cheap.test":
+        spec = {"tier": "cheap", "model": "cheap-v1", **CHEAP_PRICES}
+    else:
+        spec = {"tier": "strong", "model": "grok-4.20-0309-non-reasoning", **STRONG_PRICES}
+    budget = Budget(path, 1)
+    meter = MeteredTransport(httpx.MockTransport(lambda _: response), budget, {host: spec})
+
+    async def run():
+        async with httpx.AsyncClient(transport=meter) as client:
+            return await client.post(
+                f"https://{host}/v1/chat/completions",
+                json={"model": spec["model"], "messages": MESSAGES, "max_tokens": 256},
+            )
+
+    if reset:
+        with pytest.raises(httpx.ReadError):
+            asyncio.run(run())
+    else:
+        assert asyncio.run(run()).status_code == response.status_code
+    assert len(meter.calls) == 1
+    assert Budget(path, 1).charged == budget.charged == meter.calls[0]["cost_usd"]
+    return meter.calls[0]
+
+
+def test_complete_sse_refusal_reset_releases_hold_and_allows_fallback(tmp_path, monkeypatch):
+    cheap = _run_meter(tmp_path / "direct.jsonl", _sse_429([REFUSAL], True), reset=True)
+    assert cheap["status"] == cheap["http_status"] == 429
+    assert cheap["cost_known"] is True and cheap["cost_usd"] == 0
+
+    monkeypatch.setenv("TEST_CHEAP_KEY", "cheap-secret")
+    monkeypatch.setenv("TEST_STRONG_KEY", "strong-secret")
+    settings = _length_gateway(tmp_path)
+    calls = []
+
+    def upstream(request):
+        model = json.loads(request.content)["model"]
+        calls.append(model)
+        if model == "cheap-v1":
+            return _sse_429([REFUSAL], True)
+        return _completion({"prompt_tokens": 10, "completion_tokens": 2})
+
+    limit = 0.00224604875
+    path = tmp_path / "fallback.jsonl"
+    budget = Budget(path, limit)
+    meter = MeteredTransport(
+        httpx.MockTransport(upstream),
+        budget,
+        {
+            "cheap.test": {"tier": "cheap", "model": "cheap-v1", **CHEAP_PRICES},
+            "strong.test": {"tier": "strong", "model": "strong-v1", **STRONG_PRICES},
+        },
+    )
+    with TestClient(create_app(settings, transport=meter)) as client:
+        response = client.post(
+            "/v1/chat/completions",
+            json={"messages": MESSAGES},
+            headers={**AUTH, "x-certiroute-mode": "cheap"},
+        )
+    assert response.status_code == 200
+    assert response.headers["x-certiroute-tier"] == "strong"
+    assert calls == ["cheap-v1", "strong-v1"]
+    cheap, strong = meter.calls
+    assert cheap["reserved_usd"] == pytest.approx(CHEAP_HOLD)
+    assert cheap["cost_usd"] == 0
+    assert strong["reserved_usd"] == pytest.approx(STRONG_HOLD)
+    assert Budget(path, limit).charged == budget.charged == 0.0000175
+
+
+@pytest.mark.parametrize("reset", [False, True])
+def test_complete_sse_usage_survives_truncated_utf8_in_later_event(tmp_path, reset):
+    first = (
+        b'data: {"usage":{"prompt_tokens":100,"completion_tokens":50,'
+        b'"prompt_tokens_details":{"cached_tokens":40}},"note":"caf\xc3\xa9"}\r\n\r\n'
+    )
+    tail = b'data: {"note":"caf\xc3'
+    attempt = _run_meter(tmp_path / "budget.jsonl", _sse_429([first, tail], reset), reset=reset)
+    assert attempt["cost_known"] is True
+    assert attempt["cost_usd"] == 0.000021
+    assert attempt["usage"]["prompt_tokens_details"]["cached_tokens"] == 40
+
+
+@pytest.mark.parametrize(
+    "body,reset,known,cost",
+    [
+        (b': {"usage":{"prompt_tokens":100,"completion_tokens":50}}\n\n' + REFUSAL, False, True, 0),
+        (
+            b'data: {"nested":{"usage":{"prompt_tokens":100,"completion_tokens":50}}',
+            True,
+            False,
+            CHEAP_HOLD,
+        ),
+        (
+            b'data: {"usage":{"prompt_tokens":100,"completion_tokens":50}}\n',
+            True,
+            False,
+            CHEAP_HOLD,
+        ),
+    ],
+    ids=["comment", "unfinished-json", "unfinished-event"],
+)
+def test_sse_only_prices_complete_data_events(tmp_path, body, reset, known, cost):
+    attempt = _run_meter(tmp_path / "budget.jsonl", _sse_429([body], reset), reset=reset)
+    assert attempt["usage"] is None
+    assert attempt["cost_known"] is known
+    assert attempt["cost_usd"] == pytest.approx(cost)
+
+
+def _completion(usage):
+    return httpx.Response(
+        200,
+        json={
+            "choices": [{"message": {"role": "assistant", "content": "text"}}],
+            "usage": usage,
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    "host,ticks,known,cost", [("api.x.ai", 1, True, 1e-10), ("cheap.test", None, False, CHEAP_HOLD)]
+)
+def test_unrepresentable_tokens_do_not_interrupt_metering(tmp_path, host, ticks, known, cost):
+    usage = {"prompt_tokens": 10**309, "completion_tokens": 0}
+    if ticks is not None:
+        usage["cost_in_usd_ticks"] = ticks
+    attempt = _run_meter(tmp_path / "budget.jsonl", _completion(usage), host=host)
+    assert attempt["ok"] is True
+    assert attempt["usage"] is None
+    assert attempt["cost_known"] is known
+    assert attempt["cost_usd"] == pytest.approx(cost, rel=1e-14, abs=0)
+
+
+def test_cap_uses_same_sum_as_replayed_journal(tmp_path):
+    path = tmp_path / "budget.jsonl"
+    budget = Budget(path, 1)
+    budget.reserve(0.75, {})
+    budget.reserve(2**-54, {})
+    with pytest.raises(ValueError, match="exhausted"):
+        budget.reserve(0.25 + 2**-53, {})
+    assert Budget(path, 1).charged == budget.charged == 0.75
+
+
+def test_run_cap_accepts_exact_total_with_prior_spend(tmp_path):
+    path = tmp_path / "budget.jsonl"
+    budget = Budget(path, 2.5)
+    budget.settle(budget.reserve(2, {}), 2, {})
+    pilot = Budget(path, 2.5, run_limit=0.10)
+    pilot.settle(pilot.reserve(0.06, {}), 0.06, {})
+    pilot.reserve(0.04, {})
+    assert Budget(path, 2.5).charged == pilot.charged == 2.10
+
+
+def test_sub_picodollar_reservation_overage_halts_live_and_replayed_budget(tmp_path):
+    path = tmp_path / "budget.jsonl"
+    budget = Budget(path, 1)
+    ident = budget.reserve(1, {})
+    cost = 1 + 5e-13
+    with pytest.raises(ValueError, match="exceeded its reservation"):
+        budget.settle(ident, cost, {})
+    reopened = Budget(path, 1)
+    assert reopened.charged == budget.charged == cost
+    assert reopened.halted and budget.halted
+
+
+@pytest.mark.parametrize("tokens", [{}, {"prompt_tokens": -1, "completion_tokens": 2.5}])
+def test_openrouter_summary_keeps_known_cost_without_priceable_counts(tmp_path, tokens):
+    attempt = _run_meter(
+        tmp_path / "budget.jsonl", _completion({"cost": 0.000001, **tokens}), host="openrouter.ai"
+    )
+    assert attempt["cost_known"] is True
+    summary = summarize_calls([attempt])
+    assert summary["cost_usd"] == 0.000001
+    assert summary["unknown_cost_requests"] == 0
+    assert summary["known_prompt_tokens"] == summary["known_completion_tokens"] == 0
+    assert summary["attempts_without_usage"] == 1

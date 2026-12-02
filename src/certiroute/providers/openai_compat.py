@@ -3,7 +3,8 @@
 import asyncio
 import json
 import math
-from collections.abc import AsyncIterator
+from codecs import BOM_UTF8
+from collections.abc import AsyncIterator, Iterator
 from json import JSONDecodeError
 from typing import cast
 
@@ -40,42 +41,22 @@ def load_response_json(text: str | bytes | bytearray) -> object:
     )
 
 
-def _sse_data_payloads(text: str) -> list[str]:
-    """Join ``data:`` lines the way an SSE client assembles one event.
-
-    A usage object split across two ``data:`` lines is one JSON value. A blank
-    line ends the event, so the next ``data:`` line is a separate value.
-    """
-    payloads: list[str] = []
-    data_lines: list[str] = []
-
-    def finish() -> None:
-        nonlocal data_lines
-        if data_lines:
-            payloads.append("\n".join(data_lines))
-        data_lines = []
-
-    for line in text.splitlines():
-        if line == "":
-            finish()
-            continue
-        if line.startswith(":"):
-            continue
-        field, separator, value = line.partition(":")
-        if separator and field == "data":
-            if value.startswith(" "):
-                value = value[1:]
-            data_lines.append(value)
-    finish()
-    return payloads
+def iter_sse_data_payloads(body: bytes | bytearray) -> Iterator[bytes]:
+    """Frame complete SSE data events before decoding their UTF-8 payloads."""
+    data_lines: list[bytes] = []
+    for line in bytes(body).removeprefix(BOM_UTF8).splitlines():
+        if not line and data_lines:
+            yield b"\n".join(data_lines)
+            data_lines.clear()
+        elif line.startswith(b"data:"):
+            data_lines.append(line[5:].removeprefix(b" "))
 
 
 def iter_json_documents(text: str) -> list[object]:
     """Complete JSON values in a body that is not one JSON document.
 
-    SSE events are included with their ``data:`` lines joined. Concatenated
-    objects are included. A truncated value is skipped; this does not guess a
-    number that was cut off.
+    Concatenated objects are included. A truncated value is skipped; this
+    does not guess a number that was cut off.
     """
     decoder = json.JSONDecoder(
         parse_float=_reject_nonfinite_float,
@@ -109,13 +90,6 @@ def iter_json_documents(text: str) -> list[object]:
     stripped = text.strip()
     if stripped:
         take(stripped)
-    for line in text.splitlines():
-        data = line.strip()
-        if not data.startswith("data:"):
-            continue
-        take(data[5:].strip())
-    for payload in _sse_data_payloads(text):
-        take(payload)
     return found
 
 

@@ -5,12 +5,15 @@ import hashlib
 import json
 import math
 import os
+import sys
 import time
 import uuid
-from collections.abc import Iterator
+from codecs import BOM_UTF8
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime
+from itertools import chain
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +22,7 @@ import httpx
 from certiroute.providers.openai_compat import (
     accepts_nonstream_completion,
     iter_json_documents,
+    iter_sse_data_payloads,
     load_response_json,
 )
 from eval.repeated import quantile
@@ -28,12 +32,11 @@ def _whole_tokens(value: object) -> int | None:
     """Whole token counts, including JSON ``10.0``. Booleans and fractions stay unknown."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    if isinstance(value, float) and (
-        not math.isfinite(value) or not value.is_integer() or abs(value) > 2**53
-    ):
+    if not 0 <= value <= sys.float_info.max:
         return None
-    number = int(value)
-    return number if number >= 0 else None
+    if isinstance(value, float) and (not value.is_integer() or value > 2**53):
+        return None
+    return int(value)
 
 
 def _settle_token_usage(
@@ -60,11 +63,16 @@ def _settle_token_usage(
         basis = "actual_usage_times_recorded_cache_prices"
     else:
         basis = "uncached_input_upper_bound"
-    cost = (
-        (prompt - cached) * spec["input"]
-        + cached * spec.get("cached_input", spec["input"])
-        + completion * spec["output"]
-    ) / 1e6
+    try:
+        cost = (
+            (prompt - cached) * spec["input"]
+            + cached * spec.get("cached_input", spec["input"])
+            + completion * spec["output"]
+        ) / 1e6
+    except OverflowError:
+        return None
+    if not math.isfinite(cost):
+        return None
     stored = dict(usage)
     stored["prompt_tokens"] = prompt
     stored["completion_tokens"] = completion
@@ -158,16 +166,11 @@ def _apply_usage_price(
 
 def _price_embedded_usage(
     event: dict[str, Any],
-    received: bytes | bytearray,
+    documents: list[object],
     spec: dict[str, Any],
     host: str | None,
 ) -> None:
     """Price usage that arrived whole inside a non-single-JSON body."""
-    try:
-        text = bytes(received).decode("utf-8")
-    except UnicodeDecodeError:
-        return
-    documents = iter_json_documents(text)
     for value in reversed(documents):
         payloads: list[dict[str, Any]] = []
         if isinstance(value, dict):
@@ -182,15 +185,24 @@ def _price_embedded_usage(
                 return
 
 
-def _complete_json_document(received: bytes | bytearray) -> bool:
-    """True when the buffer is one whole JSON value, not a cut-off prefix."""
-    if not bytes(received).strip():
-        return False
-    try:
-        load_response_json(received)
-    except (ValueError, RecursionError, UnicodeDecodeError):
-        return False
-    return True
+def _record_sse_response(
+    event: dict[str, Any],
+    received: bytearray,
+    spec: dict[str, Any],
+    host: str | None,
+) -> bool:
+    documents: list[object] = []
+    complete = False
+    for data in iter_sse_data_payloads(received):
+        if data.strip() == b"[DONE]":
+            complete = bool(documents)
+            continue
+        try:
+            documents.append(load_response_json(data.decode("utf-8")))
+        except (ValueError, RecursionError):
+            continue
+    _price_embedded_usage(event, documents, spec, host)
+    return complete
 
 
 def _record_response(
@@ -199,12 +211,22 @@ def _record_response(
     received: bytearray,
     spec: dict[str, Any],
     host: str | None,
-) -> None:
+) -> bool:
+    """Record usage and report whether a refusal body arrived complete."""
+    content_type = response.headers.get("content-type", "")
+    media_type = content_type.partition(";")[0].strip().lower()
+    if media_type == "text/event-stream" or received.removeprefix(BOM_UTF8).lstrip().startswith(
+        (b"data:", b":", b"event:", b"id:", b"retry:")
+    ):
+        return _record_sse_response(event, received, spec, host)
     # An interrupted read can still have received the entire JSON object.
     try:
         payload = load_response_json(received)
     except (ValueError, RecursionError):
         payload = None
+        complete = False
+    else:
+        complete = True
     if isinstance(payload, dict):
         event["ok"] = (
             event["status"] == response.status_code
@@ -215,8 +237,21 @@ def _record_response(
             if isinstance(payload.get(field), str):
                 event["upstream_" + field] = payload[field]
         _apply_usage_price(event, payload, spec, host)
-        return
-    _price_embedded_usage(event, received, spec, host)
+        return complete
+    try:
+        documents = iter_json_documents(received.decode("utf-8"))
+    except (ValueError, RecursionError):
+        return complete
+    _price_embedded_usage(event, documents, spec, host)
+    return complete
+
+
+def _parse_journal_int(text: str) -> int | None:
+    try:
+        return int(text)
+    except ValueError:
+        # An integer past Python's digit limit cannot be a usable dollar amount.
+        return None
 
 
 def _later_journal_line_parses(lines: list[bytes]) -> bool:
@@ -228,7 +263,7 @@ def _later_journal_line_parses(lines: list[bytes]) -> bool:
         if not text:
             continue
         try:
-            json.loads(text)
+            json.loads(text, parse_int=_parse_journal_int)
         except json.JSONDecodeError:
             continue
         return True
@@ -258,7 +293,7 @@ def _split_journal(raw: bytes) -> tuple[list[Any], int]:
                 raise json.JSONDecodeError("Blank journal line", text, 0)
             return events, prefix_len
         try:
-            event = json.loads(text)
+            event = json.loads(text, parse_int=_parse_journal_int)
         except json.JSONDecodeError:
             if _later_journal_line_parses(lines[index + 1 :]):
                 raise
@@ -277,9 +312,21 @@ def _journal_usd(value: object) -> float | None:
     """Finite, non-negative dollars. Booleans and other JSON types are not amounts."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    if not math.isfinite(value) or value < 0:
+    try:
+        amount = float(value)
+    except OverflowError:
         return None
-    return float(value)
+    if not math.isfinite(amount) or amount < 0:
+        return None
+    return amount
+
+
+def _total_usd(amounts: Iterable[float]) -> float:
+    try:
+        return math.fsum(amounts)
+    except OverflowError:
+        # Entries are non-negative, so overflow still means the budget is exhausted.
+        return math.inf
 
 
 def _quarantine_torn_tail(path: Path, raw: bytes, prefix_len: int) -> None:
@@ -361,6 +408,7 @@ class Budget:
                     self._note_settle(ident, usd, event)
             self._settle_orphans()
         self.initial_charged = self.charged
+        self._opening_ids = frozenset(self.entries) if run_limit is not None else frozenset()
 
     def _note_reserve(self, ident: str, usd: float, event: dict[str, Any]) -> None:
         """Record a hold. A later line cannot replace a settled charge with less."""
@@ -375,12 +423,6 @@ class Budget:
             self.entries[ident] = usd
             self._reserve_metadata[ident] = event
 
-    def _commit_settle(self, ident: str, usd: float, event: dict[str, Any]) -> None:
-        self.entries[ident] = usd
-        self.settled.add(ident)
-        self.halted = self.halted or bool(event.get("reservation_exceeded", False))
-        self._settle_event[ident] = event
-
     def _note_settle(self, ident: str, usd: float, event: dict[str, Any]) -> None:
         """Apply the first settlement. Do not let a later object lower it.
 
@@ -389,18 +431,19 @@ class Budget:
         can be lower than the hold, including zero.
         """
         previous = self._settle_event.get(ident)
-        if previous is None:
-            self._commit_settle(ident, usd, event)
+        if previous is None or (
+            previous.get("recovered") == _ORPHAN_RECOVERY
+            and event.get("recovered") != _ORPHAN_RECOVERY
+        ):
+            hold = float(self._reserve_metadata[ident]["usd"])
+            self.halted = self.halted or usd > hold
+            self.settled.add(ident)
+        elif usd > self.entries[ident]:
+            self.halted = self.halted or event.get("reservation_exceeded") is True
+        else:
             return
-        recovered = previous.get("recovered") == _ORPHAN_RECOVERY
-        actual = event.get("recovered") != _ORPHAN_RECOVERY
-        if recovered and actual:
-            self._commit_settle(ident, usd, event)
-            return
-        if usd > self.entries[ident]:
-            self.entries[ident] = usd
-            self.halted = self.halted or bool(event.get("reservation_exceeded", False))
-            self._settle_event[ident] = event
+        self.entries[ident] = usd
+        self._settle_event[ident] = event
 
     def _settle_orphans(self) -> None:
         """Close crash leftovers at the reserved amount. Do not drop the hold."""
@@ -426,36 +469,44 @@ class Budget:
 
     @property
     def charged(self) -> float:
-        return math.fsum(self.entries.values())
+        return _total_usd(self.entries.values())
 
     def append(self, event: dict[str, Any]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self.path.open("a", encoding="utf-8") as stream:
-            stream.write(json.dumps(event, allow_nan=False) + "\n")
+        row = (json.dumps(event, allow_nan=False) + "\n").encode("utf-8")
+        with self.path.open("ab+") as stream:
+            if stream.tell():
+                stream.seek(-1, os.SEEK_END)
+                if stream.read(1) not in (b"\n", b"\r"):
+                    row = b"\n" + row
+            stream.write(row)
             stream.flush()
             os.fsync(stream.fileno())
 
     def reserve(self, usd: float, metadata: dict[str, Any]) -> str:
         if self.halted:
             raise ValueError("Live budget halted after an unexpected provider charge")
-        if not math.isfinite(usd) or usd <= 0:
+        amount = _journal_usd(usd)
+        if amount is None or amount <= 0:
             raise ValueError("Invalid reservation")
-        if self.charged + usd > self.limit:
+        if _total_usd(chain(self.entries.values(), (amount,))) > self.limit:
             raise ValueError("Live budget exhausted before sending request")
-        if (
-            self.run_limit is not None
-            and self.charged - self.initial_charged + usd > self.run_limit
-        ):
-            raise ValueError("Pilot budget exhausted before sending request")
+        if self.run_limit is not None:
+            run_entries = (
+                charge for ident, charge in self.entries.items() if ident not in self._opening_ids
+            )
+            if _total_usd(chain(run_entries, (amount,))) > self.run_limit:
+                raise ValueError("Pilot budget exhausted before sending request")
         ident = uuid.uuid4().hex
         self.append({**metadata, "event": "reserve", "id": ident, "usd": usd})
-        self.entries[ident] = usd
+        self.entries[ident] = amount
         return ident
 
     def settle(self, ident: str, usd: float, metadata: dict[str, Any]) -> None:
-        if ident not in self.entries or ident in self.settled or not math.isfinite(usd) or usd < 0:
+        amount = _journal_usd(usd)
+        if ident not in self.entries or ident in self.settled or amount is None:
             raise ValueError("Invalid settlement")
-        exceeded = usd > self.entries[ident] + 1e-12
+        exceeded = amount > self.entries[ident]
         self.append(
             {
                 **metadata,
@@ -465,7 +516,7 @@ class Budget:
                 "reservation_exceeded": exceeded,
             }
         )
-        self.entries[ident] = usd
+        self.entries[ident] = amount
         self.settled.add(ident)
         if exceeded:
             self.halted = True
@@ -601,7 +652,7 @@ class MeteredTransport(httpx.AsyncBaseTransport):
                 if response is not None:
                     if event["status"] != response.status_code:
                         event["http_status"] = response.status_code
-                    _record_response(event, response, received, spec, host)
+                    complete_body = _record_response(event, response, received, spec, host)
                     # A finished refusal body followed by a read reset is still
                     # that refusal. A cut-off body stays a transport error and
                     # keeps the reservation. Timeouts are unchanged.
@@ -609,7 +660,7 @@ class MeteredTransport(httpx.AsyncBaseTransport):
                         read_reset
                         and response.status_code == 429
                         and not event["cost_known"]
-                        and _complete_json_document(received)
+                        and complete_body
                     ):
                         event["status"] = 429
                     # A refusal with no billable usage must not hold the ceiling.
@@ -634,7 +685,15 @@ def summarize_calls(calls: list[dict[str, Any]]) -> dict[str, Any]:
         return {"requests": 0, "status": "not_run"}
     latencies = [c["latency_ms"] for c in calls]
     attempts = [a for c in calls for a in c.get("attempts", [c])]
-    known_usage = [a["usage"] for a in attempts if a.get("usage") is not None]
+    known_usage = []
+    for attempt in attempts:
+        usage = attempt.get("usage")
+        if not isinstance(usage, dict):
+            continue
+        prompt = _whole_tokens(usage.get("prompt_tokens"))
+        completion = _whole_tokens(usage.get("completion_tokens"))
+        if prompt is not None and completion is not None:
+            known_usage.append((prompt, completion))
     return {
         "requests": len(calls),
         "error_rate": sum(not c["ok"] for c in calls) / len(calls),
@@ -642,7 +701,7 @@ def summarize_calls(calls: list[dict[str, Any]]) -> dict[str, Any]:
         "latency_p95_ms": quantile(latencies, 0.95),
         "cost_usd": math.fsum(c["cost_usd"] for c in calls),
         "unknown_cost_requests": sum(not c["cost_known"] for c in calls),
-        "known_prompt_tokens": sum(u["prompt_tokens"] for u in known_usage),
-        "known_completion_tokens": sum(u["completion_tokens"] for u in known_usage),
-        "attempts_without_usage": sum(a.get("usage") is None for a in attempts),
+        "known_prompt_tokens": sum(prompt for prompt, _ in known_usage),
+        "known_completion_tokens": sum(completion for _, completion in known_usage),
+        "attempts_without_usage": len(attempts) - len(known_usage),
     }
