@@ -25,7 +25,8 @@ subnormal threshold and a swapped code object still fail closed the way round
 5 describes.
 
 A complete HTTP 429 body followed by `httpx.ReadError` is settled as that
-refusal. If the body has no priceable usage, the hold is released
+refusal. For SSE, a complete text or JSON `data:` event followed by a complete
+`[DONE]` qualifies. If the body has no priceable usage, the hold is released
 (`cost_basis: rate_limit_without_usage`) and the strong fallback can reserve.
 A 429 body that parses and carries usage is priced as before. A truncated
 body stays `transport_error` with `http_status` 429 and keeps the reservation.
@@ -45,10 +46,10 @@ id. A later settle cannot undercut a settle that was not an orphan recovery;
 if it is larger, the charge rises. An orphan-recovery settle
 (`recovered: unsettled_reservation`) can still be replaced by a later actual
 settlement, including a lower one. That is the process which still held the
-reservation recording the real cost after another open closed the orphan. A
-crafted file that marks a real settlement as an orphan recovery can still be
-followed by a lower settle; the loader does not have another way to tell that
-line from the one `_settle_orphans` writes. A non-numeric `usd` (`string`,
+reservation recording the real cost after another open closed the orphan. When
+the owner supplies the same `recovered` metadata, the writer preserves it and
+adds `orphan_recovery: false` so replay applies the actual charge. Rows without
+this flag still use the original recovery marker. A non-numeric `usd` (`string`,
 `null`, array), a boolean, a negative, or a non-finite number is ignored and
 is not copied into a new settle line, so the rest of the file still opens and
 `charged` stays a sum of real dollars. A missing `id` still raises, and the

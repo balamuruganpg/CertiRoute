@@ -134,6 +134,23 @@ def test_higher_duplicate_settlement_requires_boolean_halt_flag(tmp_path, flag, 
     assert budget.halted is halted
 
 
+def test_late_owner_settlement_can_carry_recovery_metadata(tmp_path):
+    path = tmp_path / "budget.jsonl"
+    owner = Budget(path, 1)
+    ident = owner.reserve(0.50, {})
+    assert Budget(path, 1).charged == 0.50
+
+    owner.settle(ident, 0.25, {"recovered": "unsettled_reservation"})
+    reopened = Budget(path, 1)
+    assert reopened.charged == owner.charged == 0.25
+    assert not reopened.halted
+    assert json.loads(path.read_bytes().splitlines()[-1])["recovered"] == "unsettled_reservation"
+    reopened.reserve(0.625, {})
+    assert Budget(path, 1).charged == reopened.charged == 0.875
+    reopened.append({"event": "settle", "id": ident, "usd": 0.125})
+    assert Budget(path, 1).charged == 0.875
+
+
 class _Body(httpx.AsyncByteStream):
     def __init__(self, chunks, reset):
         self.chunks = chunks
@@ -149,13 +166,13 @@ class _Body(httpx.AsyncByteStream):
         pass
 
 
-def _sse_429(chunks, reset):
+def _sse_429(chunks, reset, *, typed=True):
+    headers = {"Content-Length": str(sum(map(len, chunks)))}
+    if typed:
+        headers["Content-Type"] = "text/event-stream"
     return httpx.Response(
         429,
-        headers={
-            "Content-Type": "text/event-stream",
-            "Content-Length": str(sum(map(len, chunks))),
-        },
+        headers=headers,
         stream=_Body(chunks, reset),
     )
 
@@ -185,8 +202,11 @@ def _run_meter(path, response, host="cheap.test", reset=False):
     return meter.calls[0]
 
 
-def test_complete_sse_refusal_reset_releases_hold_and_allows_fallback(tmp_path, monkeypatch):
-    cheap = _run_meter(tmp_path / "direct.jsonl", _sse_429([REFUSAL], True), reset=True)
+@pytest.mark.parametrize(
+    "body", [REFUSAL, b"data: rate limited\n\ndata: [DONE]\n\n"], ids=["json", "text"]
+)
+def test_complete_sse_refusal_reset_releases_hold_and_allows_fallback(tmp_path, monkeypatch, body):
+    cheap = _run_meter(tmp_path / "direct.jsonl", _sse_429([body], True), reset=True)
     assert cheap["status"] == cheap["http_status"] == 429
     assert cheap["cost_known"] is True and cheap["cost_usd"] == 0
 
@@ -199,7 +219,7 @@ def test_complete_sse_refusal_reset_releases_hold_and_allows_fallback(tmp_path, 
         model = json.loads(request.content)["model"]
         calls.append(model)
         if model == "cheap-v1":
-            return _sse_429([REFUSAL], True)
+            return _sse_429([body], True)
         return _completion({"prompt_tokens": 10, "completion_tokens": 2})
 
     limit = 0.00224604875
@@ -224,8 +244,9 @@ def test_complete_sse_refusal_reset_releases_hold_and_allows_fallback(tmp_path, 
     assert calls == ["cheap-v1", "strong-v1"]
     cheap, strong = meter.calls
     assert cheap["reserved_usd"] == pytest.approx(CHEAP_HOLD)
-    assert cheap["cost_usd"] == 0
+    assert cheap["cost_known"] is True and cheap["cost_usd"] == 0
     assert strong["reserved_usd"] == pytest.approx(STRONG_HOLD)
+    assert strong["cost_known"] is True and strong["cost_usd"] == 0.0000175
     assert Budget(path, limit).charged == budget.charged == 0.0000175
 
 
@@ -239,6 +260,34 @@ def test_complete_sse_usage_survives_truncated_utf8_in_later_event(tmp_path, res
     attempt = _run_meter(tmp_path / "budget.jsonl", _sse_429([first, tail], reset), reset=reset)
     assert attempt["cost_known"] is True
     assert attempt["cost_usd"] == 0.000021
+    assert attempt["usage"]["prompt_tokens_details"]["cached_tokens"] == 40
+
+
+@pytest.mark.parametrize("reset", [False, True], ids=["eof", "reset"])
+@pytest.mark.parametrize("field", [b"id", b"x-provider: mock"], ids=["bare-id", "extension"])
+def test_untyped_sse_refusal_ignores_usage_in_comment(tmp_path, reset, field):
+    comment = (
+        b': {"usage":{"prompt_tokens":100,"completion_tokens":50,'
+        b'"prompt_tokens_details":{"cached_tokens":40}},"note":"caf\xc3\xa9"}\n\n'
+    )
+    refusal = b'data: {"error":{"message":"rate limited"}}\n\ndata: [DONE]\n\n'
+    response = _sse_429([field + b"\n" + comment + refusal], reset, typed=False)
+    attempt = _run_meter(tmp_path / "budget.jsonl", response, reset=reset)
+    assert attempt["status"] == 429
+    assert attempt["usage"] is None
+    assert attempt["cost_known"] is True and attempt["cost_usd"] == 0
+
+
+@pytest.mark.parametrize("reset", [False, True], ids=["eof", "reset"])
+def test_untyped_sse_keeps_usage_before_truncated_utf8(tmp_path, reset):
+    chunks = [
+        b'id\ndata: {"usage":{"prompt_tokens":100,"completion_tokens":50,'
+        b'"prompt_tokens_details":{"cached_tokens":40}}}\n\n',
+        b'data: {"note":"caf\xc3',
+    ]
+    response = _sse_429(chunks, reset, typed=False)
+    attempt = _run_meter(tmp_path / "budget.jsonl", response, reset=reset)
+    assert attempt["cost_known"] is True and attempt["cost_usd"] == 0.000021
     assert attempt["usage"]["prompt_tokens_details"]["cached_tokens"] == 40
 
 
@@ -310,6 +359,24 @@ def test_run_cap_accepts_exact_total_with_prior_spend(tmp_path):
     pilot.settle(pilot.reserve(0.06, {}), 0.06, {})
     pilot.reserve(0.04, {})
     assert Budget(path, 2.5).charged == pilot.charged == 2.10
+
+
+@pytest.mark.parametrize("per_run", [False, True], ids=["global", "per-run"])
+def test_cap_accepts_exact_cent_sum(tmp_path, per_run):
+    path = tmp_path / "budget.jsonl"
+    limit = 1 if per_run else 0.30
+    if per_run:
+        prior = Budget(path, limit)
+        prior.settle(prior.reserve(0.50, {}), 0.50, {})
+    budget = Budget(path, limit, run_limit=0.30 if per_run else None)
+    budget.settle(budget.reserve(0.10, {}), 0.10, {})
+
+    exhausted = "Pilot budget exhausted" if per_run else "Live budget exhausted"
+    with pytest.raises(ValueError, match=exhausted):
+        budget.reserve(math.nextafter(0.20, math.inf), {})
+    budget.reserve(0.20, {})
+    assert Budget(path, limit).charged == budget.charged
+    assert budget.charged == pytest.approx(0.80 if per_run else 0.30)
 
 
 def test_sub_picodollar_reservation_overage_halts_live_and_replayed_budget(tmp_path):

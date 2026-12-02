@@ -5,6 +5,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import sys
 import time
 import uuid
@@ -13,6 +14,7 @@ from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime
+from fractions import Fraction
 from itertools import chain
 from pathlib import Path
 from typing import Any
@@ -192,17 +194,32 @@ def _record_sse_response(
     host: str | None,
 ) -> bool:
     documents: list[object] = []
+    has_data = False
     complete = False
     for data in iter_sse_data_payloads(received):
         if data.strip() == b"[DONE]":
-            complete = bool(documents)
+            complete = has_data
             continue
         try:
-            documents.append(load_response_json(data.decode("utf-8")))
+            text = data.decode("utf-8")
+            has_data = has_data or bool(text.strip())
+            documents.append(load_response_json(text))
         except (ValueError, RecursionError):
             continue
     _price_embedded_usage(event, documents, spec, host)
     return complete
+
+
+def _looks_like_sse(received: bytearray, *, untyped: bool) -> bool:
+    start = received.removeprefix(BOM_UTF8).lstrip()
+    if re.match(rb":|(?:data|event|id|retry)(?:[:\r\n]|$)", start):
+        return True
+    # A leading extension field needs a complete data event to identify an untyped stream.
+    return (
+        untyped
+        and re.match(rb"[\w-]+:", start) is not None
+        and next(iter_sse_data_payloads(received), None) is not None
+    )
 
 
 def _record_response(
@@ -215,9 +232,7 @@ def _record_response(
     """Record usage and report whether a refusal body arrived complete."""
     content_type = response.headers.get("content-type", "")
     media_type = content_type.partition(";")[0].strip().lower()
-    if media_type == "text/event-stream" or received.removeprefix(BOM_UTF8).lstrip().startswith(
-        (b"data:", b":", b"event:", b"id:", b"retry:")
-    ):
+    if media_type == "text/event-stream" or _looks_like_sse(received, untyped=not media_type):
         return _record_sse_response(event, received, spec, host)
     # An interrupted read can still have received the entire JSON object.
     try:
@@ -308,6 +323,10 @@ def _split_journal(raw: bytes) -> tuple[list[Any], int]:
 _ORPHAN_RECOVERY = "unsettled_reservation"
 
 
+def _is_orphan_recovery(event: dict[str, Any]) -> bool:
+    return event.get("recovered") == _ORPHAN_RECOVERY and event.get("orphan_recovery") is not False
+
+
 def _journal_usd(value: object) -> float | None:
     """Finite, non-negative dollars. Booleans and other JSON types are not amounts."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -327,6 +346,14 @@ def _total_usd(amounts: Iterable[float]) -> float:
     except OverflowError:
         # Entries are non-negative, so overflow still means the budget is exhausted.
         return math.inf
+
+
+def _exceeds_cap(amounts: Iterable[float], limit: float) -> bool:
+    charges = tuple(amounts)
+    # Resolve apparent overages using the exact decimal amounts written to the journal.
+    return _total_usd(charges) > limit and sum(Fraction(str(usd)) for usd in charges) > Fraction(
+        str(float(limit))
+    )
 
 
 def _quarantine_torn_tail(path: Path, raw: bytes, prefix_len: int) -> None:
@@ -431,10 +458,7 @@ class Budget:
         can be lower than the hold, including zero.
         """
         previous = self._settle_event.get(ident)
-        if previous is None or (
-            previous.get("recovered") == _ORPHAN_RECOVERY
-            and event.get("recovered") != _ORPHAN_RECOVERY
-        ):
+        if previous is None or (_is_orphan_recovery(previous) and not _is_orphan_recovery(event)):
             hold = float(self._reserve_metadata[ident]["usd"])
             self.halted = self.halted or usd > hold
             self.settled.add(ident)
@@ -489,13 +513,13 @@ class Budget:
         amount = _journal_usd(usd)
         if amount is None or amount <= 0:
             raise ValueError("Invalid reservation")
-        if _total_usd(chain(self.entries.values(), (amount,))) > self.limit:
+        if _exceeds_cap(chain(self.entries.values(), (amount,)), self.limit):
             raise ValueError("Live budget exhausted before sending request")
         if self.run_limit is not None:
             run_entries = (
                 charge for ident, charge in self.entries.items() if ident not in self._opening_ids
             )
-            if _total_usd(chain(run_entries, (amount,))) > self.run_limit:
+            if _exceeds_cap(chain(run_entries, (amount,)), self.run_limit):
                 raise ValueError("Pilot budget exhausted before sending request")
         ident = uuid.uuid4().hex
         self.append({**metadata, "event": "reserve", "id": ident, "usd": usd})
@@ -507,6 +531,8 @@ class Budget:
         if ident not in self.entries or ident in self.settled or amount is None:
             raise ValueError("Invalid settlement")
         exceeded = amount > self.entries[ident]
+        if metadata.get("recovered") == _ORPHAN_RECOVERY:
+            metadata = {**metadata, "orphan_recovery": False}
         self.append(
             {
                 **metadata,
