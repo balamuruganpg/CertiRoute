@@ -9,7 +9,7 @@ import re
 import sys
 import time
 import uuid
-from codecs import BOM_UTF8
+from codecs import BOM_UTF8, utf_8_decode
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -120,7 +120,15 @@ def reservation_usd(messages: object, max_tokens: int, prices: dict[str, Any]) -
     if not isinstance(input_rate, (int, float)) or not isinstance(output_rate, (int, float)):
         raise ValueError("Invalid reservation price")
     input_bound = len(json.dumps(messages, ensure_ascii=False).encode()) + 1024
-    return 1.10 * (input_bound * input_rate + max_tokens * output_rate) / 1e6
+    if any(
+        isinstance(rate, float) and not math.isfinite(rate) for rate in (input_rate, output_rate)
+    ):
+        return 1.10 * (input_bound * input_rate + max_tokens * output_rate) / 1e6
+    # Use the recorded decimal rates and round only the final journal amount.
+    input_price = Fraction(str(input_rate)) if isinstance(input_rate, float) else input_rate
+    output_price = Fraction(str(output_rate)) if isinstance(output_rate, float) else output_rate
+    base = input_bound * input_price + max_tokens * output_price
+    return float(Fraction("1.10") * base / 1_000_000)
 
 
 def _apply_usage_price(
@@ -212,13 +220,23 @@ def _record_sse_response(
 
 def _looks_like_sse(received: bytearray, *, untyped: bool) -> bool:
     start = received.removeprefix(BOM_UTF8).lstrip()
-    if re.match(rb":|(?:data|event|id|retry)(?:[:\r\n]|$)", start):
+    field = rb":|(?:data|event|id|retry)(?:[:\r\n]|$)"
+    if re.match(field, start):
         return True
-    # A data field identifies a stream with a leading extension, even in an open frame.
-    if not untyped or re.search(rb"[\r\n]data(?:[:\r\n]|$)", start) is None:
+    # An open frame may end with metadata or part of its first data field.
+    if not untyped or re.search(rb"[\r\n](?:" + field + rb"|(?:d|da|dat)\Z)", start) is None:
         return False
-    # Keep plausible JSON starts eligible for JSON recovery.
-    return re.match(rb'"|\{\s*["}]|\[\s*(?:[\[\]{"0-9-]|true\b|false\b|null\b)', start) is None
+    if re.match(rb'"|\{\s*["}]|\[\s*(?:[\[\]{"0-9-]|true\b|false\b|null\b)', start) is None:
+        return True
+    # A complete JSON value before the first colon can itself be an extension name.
+    extension = re.match(rb"([^:\r\n]+):", start)
+    if extension is None:
+        return False
+    try:
+        load_response_json(extension[1])
+    except (ValueError, RecursionError):
+        return False
+    return True
 
 
 def _record_response(
@@ -253,7 +271,9 @@ def _record_response(
         _apply_usage_price(event, payload, spec, host)
         return complete
     try:
-        documents = iter_json_documents(received.decode("utf-8"))
+        # Decode the complete UTF-8 prefix when the read ends mid-character.
+        text, _ = utf_8_decode(received, "strict", False)
+        documents = iter_json_documents(text)
     except (ValueError, RecursionError):
         return complete
     _price_embedded_usage(event, documents, spec, host)
