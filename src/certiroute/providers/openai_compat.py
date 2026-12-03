@@ -48,8 +48,9 @@ def iter_sse_data_payloads(body: bytes | bytearray) -> Iterator[bytes]:
         if not line and data_lines:
             yield b"\n".join(data_lines)
             data_lines.clear()
-        elif line.startswith(b"data:"):
-            data_lines.append(line[5:].removeprefix(b" "))
+        field, _, value = line.partition(b":")
+        if field == b"data":
+            data_lines.append(value.removeprefix(b" "))
 
 
 def iter_json_documents(text: str) -> list[object]:

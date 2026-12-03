@@ -154,13 +154,13 @@ def test_late_owner_settlement_can_carry_recovery_metadata(tmp_path):
 class _Body(httpx.AsyncByteStream):
     def __init__(self, chunks, reset):
         self.chunks = chunks
-        self.reset = reset
+        self.read_error = httpx.ReadError("reset") if reset else None
 
     async def __aiter__(self):
         for chunk in self.chunks:
             yield chunk
-        if self.reset:
-            raise httpx.ReadError("reset")
+        if self.read_error is not None:
+            raise self.read_error
 
     async def aclose(self):
         pass
@@ -193,8 +193,10 @@ def _run_meter(path, response, host="cheap.test", reset=False):
             )
 
     if reset:
-        with pytest.raises(httpx.ReadError):
+        read_error = response.stream.read_error
+        with pytest.raises(httpx.ReadError) as raised:
             asyncio.run(run())
+        assert raised.value is read_error
     else:
         assert asyncio.run(run()).status_code == response.status_code
     assert len(meter.calls) == 1
@@ -209,8 +211,11 @@ def _run_meter(path, response, host="cheap.test", reset=False):
         b"data: rate limited\n\ndata: [DONE]\n\n",
         b"event: error\ndata:  \n\ndata: [DONE]\n\n",
         b"event: error\ndata:\ndata:\n\ndata: [DONE]\n\n",
+        b"event: error\ndata\ndata\n\ndata: [DONE]\n\n",
+        b"event: error\ndata:\ndata\n\ndata: [DONE]\n\n",
+        b"event: error\ndata\ndata:\n\ndata: [DONE]\n\n",
     ],
-    ids=["json", "text", "space", "newline"],
+    ids=["json", "text", "space", "newline", "bare-data", "colon-then-bare", "bare-then-colon"],
 )
 def test_complete_sse_refusal_reset_releases_hold_and_allows_fallback(tmp_path, monkeypatch, body):
     cheap = _run_meter(tmp_path / "direct.jsonl", _sse_429([body], True), reset=True)
@@ -276,6 +281,10 @@ UNTYPED_SSE_PREFIXES = [
     pytest.param(b"x-provider", id="bare-extension"),
     pytest.param(b"x.provider: mock", id="dotted-extension"),
     pytest.param("séquence: mock".encode(), id="unicode-extension"),
+    pytest.param(b"x provider: mock", id="spaced-extension"),
+    pytest.param(b"x provider", id="bare-spaced-extension"),
+    pytest.param(b"x-provider : mock", id="space-before-colon"),
+    pytest.param(b"[provider]: mock", id="bracketed-extension"),
 ]
 SSE_USAGE = (
     b'{"usage":{"prompt_tokens":100,"completion_tokens":50,'
@@ -323,6 +332,29 @@ def test_untyped_sse_ignores_usage_in_unfinished_frame(tmp_path, reset, frame):
     assert attempt["cost_usd"] == pytest.approx(CHEAP_HOLD if reset else 0)
 
 
+@pytest.mark.parametrize("reset", [False, True], ids=["eof", "reset"])
+@pytest.mark.parametrize("ending", [b"", b"\n", b"\n\n"], ids=["bare", "line", "frame"])
+@pytest.mark.parametrize(
+    "prefix", [b"x-provider: mock\n: ", b"x-provider: "], ids=["comment", "extension-value"]
+)
+def test_untyped_sse_bare_data_keeps_ignored_fields_unbilled(tmp_path, reset, ending, prefix):
+    body = prefix + SSE_USAGE + b"\ndata" + ending
+    response = _sse_429([body], reset, typed=False)
+    attempt = _run_meter(tmp_path / "budget.jsonl", response, reset=reset)
+    assert attempt["status"] == ("transport_error" if reset else 429)
+    assert attempt["usage"] is None
+    assert attempt["cost_known"] is not reset
+    assert attempt["cost_usd"] == (CHEAP_HOLD if reset else 0)
+
+
+@pytest.mark.parametrize("opening,closing", [(b"", b""), (b"[\n", b"\n]")], ids=["object", "array"])
+def test_untyped_json_recovery_keeps_usage_before_a_data_line(tmp_path, opening, closing):
+    body = opening + SSE_USAGE + closing + b"\ndata: [DONE]\n\n"
+    response = _sse_429([body], True, typed=False)
+    attempt = _run_meter(tmp_path / "budget.jsonl", response, reset=True)
+    assert attempt["cost_known"] is True and attempt["cost_usd"] == 0.000021
+
+
 @pytest.mark.parametrize(
     "body,reset,known,cost",
     [
@@ -339,8 +371,10 @@ def test_untyped_sse_ignores_usage_in_unfinished_frame(tmp_path, reset, frame):
             False,
             CHEAP_HOLD,
         ),
+        (b"event: error\ndata\n\ndata: [DONE]\n\n", True, False, CHEAP_HOLD),
+        (b"event: error\ndata:\n\ndata: [DONE]\n\n", True, False, CHEAP_HOLD),
     ],
-    ids=["comment", "unfinished-json", "unfinished-event"],
+    ids=["comment", "unfinished-json", "unfinished-event", "empty-bare-data", "empty-colon-data"],
 )
 def test_sse_only_prices_complete_data_events(tmp_path, body, reset, known, cost):
     attempt = _run_meter(tmp_path / "budget.jsonl", _sse_429([body], reset), reset=reset)
@@ -432,6 +466,42 @@ def test_cap_rejects_overage_rounded_to_limit(tmp_path, per_run):
     reopened = Budget(path, limit)
     assert budget.entries == reopened.entries == {**prior_entries, current_id: 0.25}
     assert budget.charged == reopened.charged == (0.375 if per_run else 0.25)
+
+
+@pytest.mark.parametrize("per_run", [False, True], ids=["global", "per-run"])
+@pytest.mark.parametrize("settled", [False, True], ids=["open-hold", "settled"])
+def test_cap_rejects_decimal_overage_rounded_below_limit(tmp_path, per_run, settled):
+    path = tmp_path / "budget.jsonl"
+    limit = 1 if per_run else 0.17
+    prior_entries = {}
+    if per_run:
+        prior = Budget(path, limit)
+        prior_id = prior.reserve(0.125, {})
+        prior.settle(prior_id, 0.125, {})
+        prior_entries[prior_id] = 0.125
+    budget = Budget(path, limit, run_limit=0.17 if per_run else None)
+    current_id = budget.reserve(0.15, {})
+    if settled:
+        budget.settle(current_id, 0.15, {})
+
+    exhausted = "Pilot budget exhausted" if per_run else "Live budget exhausted"
+    first_over = math.nextafter(0.02, math.inf)
+    journal = path.read_bytes()
+    for overage in (first_over, math.nextafter(first_over, math.inf)):
+        with pytest.raises(ValueError, match=exhausted):
+            budget.reserve(overage, {})
+    assert path.read_bytes() == journal
+    assert budget.entries == {**prior_entries, current_id: 0.15}
+    assert budget.charged == (0.275 if per_run else 0.15)
+    if settled:
+        reopened = Budget(path, limit)
+        assert reopened.entries == budget.entries
+        assert reopened.charged == budget.charged
+
+    budget.reserve(0.02, {})
+    reopened = Budget(path, limit)
+    assert reopened.entries == budget.entries
+    assert reopened.charged == budget.charged
 
 
 def test_sub_picodollar_reservation_overage_halts_live_and_replayed_budget(tmp_path):

@@ -215,12 +215,10 @@ def _looks_like_sse(received: bytearray, *, untyped: bool) -> bool:
     if re.match(rb":|(?:data|event|id|retry)(?:[:\r\n]|$)", start):
         return True
     # A data field identifies a stream with a leading extension, even in an open frame.
-    return (
-        untyped
-        and not start.startswith((b"{", b"[", b'"'))
-        and re.match(rb"[^:\s]+[:\r\n]", start) is not None
-        and re.search(rb"[\r\n]data:", start) is not None
-    )
+    if not untyped or re.search(rb"[\r\n]data(?:[:\r\n]|$)", start) is None:
+        return False
+    # Keep plausible JSON starts eligible for JSON recovery.
+    return re.match(rb'"|\{\s*["}]|\[\s*(?:[\[\]{"0-9-]|true\b|false\b|null\b)', start) is None
 
 
 def _record_response(
@@ -350,11 +348,8 @@ def _total_usd(amounts: Iterable[float]) -> float:
 
 
 def _exceeds_cap(amounts: Iterable[float], limit: float) -> bool:
-    charges = tuple(amounts)
-    # At the cap, rounding can hide a decimal overage or make equality look like one.
-    return _total_usd(charges) >= limit and sum(Fraction(str(usd)) for usd in charges) > Fraction(
-        str(float(limit))
-    )
+    # Compare journal decimals directly so binary rounding cannot affect admission.
+    return sum(Fraction(str(usd)) for usd in amounts) > Fraction(str(float(limit)))
 
 
 def _quarantine_torn_tail(path: Path, raw: bytes, prefix_len: int) -> None:

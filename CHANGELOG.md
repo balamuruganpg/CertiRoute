@@ -25,9 +25,10 @@ subnormal threshold and a swapped code object still fail closed the way round
 5 describes.
 
 A complete HTTP 429 body followed by `httpx.ReadError` is settled as that
-refusal. For SSE, a complete text or JSON `data:` event followed by a complete
-`[DONE]` qualifies. If the body has no priceable usage, the hold is released
-(`cost_basis: rate_limit_without_usage`) and the strong fallback can reserve.
+refusal. For SSE, a complete event with a nonempty data payload followed by a
+complete `[DONE]` qualifies. Bare `data` fields contribute empty values, so two
+in one event produce a newline. If the body has no priceable usage, the hold is
+released (`cost_basis: rate_limit_without_usage`) and the strong fallback can reserve.
 A 429 body that parses and carries usage is priced as before. A truncated
 body stays `transport_error` with `http_status` 429 and keeps the reservation.
 Timeouts, cancellations, other transport errors, and HTTP 200 with missing
