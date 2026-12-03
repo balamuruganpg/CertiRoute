@@ -202,7 +202,7 @@ def _record_sse_response(
             continue
         try:
             text = data.decode("utf-8")
-            has_data = has_data or bool(text.strip())
+            has_data = has_data or bool(text)
             documents.append(load_response_json(text))
         except (ValueError, RecursionError):
             continue
@@ -214,11 +214,12 @@ def _looks_like_sse(received: bytearray, *, untyped: bool) -> bool:
     start = received.removeprefix(BOM_UTF8).lstrip()
     if re.match(rb":|(?:data|event|id|retry)(?:[:\r\n]|$)", start):
         return True
-    # A leading extension field needs a complete data event to identify an untyped stream.
+    # A data field identifies a stream with a leading extension, even in an open frame.
     return (
         untyped
-        and re.match(rb"[\w-]+:", start) is not None
-        and next(iter_sse_data_payloads(received), None) is not None
+        and not start.startswith((b"{", b"[", b'"'))
+        and re.match(rb"[^:\s]+[:\r\n]", start) is not None
+        and re.search(rb"[\r\n]data:", start) is not None
     )
 
 
@@ -350,8 +351,8 @@ def _total_usd(amounts: Iterable[float]) -> float:
 
 def _exceeds_cap(amounts: Iterable[float], limit: float) -> bool:
     charges = tuple(amounts)
-    # Resolve apparent overages using the exact decimal amounts written to the journal.
-    return _total_usd(charges) > limit and sum(Fraction(str(usd)) for usd in charges) > Fraction(
+    # At the cap, rounding can hide a decimal overage or make equality look like one.
+    return _total_usd(charges) >= limit and sum(Fraction(str(usd)) for usd in charges) > Fraction(
         str(float(limit))
     )
 

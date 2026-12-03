@@ -203,7 +203,14 @@ def _run_meter(path, response, host="cheap.test", reset=False):
 
 
 @pytest.mark.parametrize(
-    "body", [REFUSAL, b"data: rate limited\n\ndata: [DONE]\n\n"], ids=["json", "text"]
+    "body",
+    [
+        REFUSAL,
+        b"data: rate limited\n\ndata: [DONE]\n\n",
+        b"event: error\ndata:  \n\ndata: [DONE]\n\n",
+        b"event: error\ndata:\ndata:\n\ndata: [DONE]\n\n",
+    ],
+    ids=["json", "text", "space", "newline"],
 )
 def test_complete_sse_refusal_reset_releases_hold_and_allows_fallback(tmp_path, monkeypatch, body):
     cheap = _run_meter(tmp_path / "direct.jsonl", _sse_429([body], True), reset=True)
@@ -263,14 +270,24 @@ def test_complete_sse_usage_survives_truncated_utf8_in_later_event(tmp_path, res
     assert attempt["usage"]["prompt_tokens_details"]["cached_tokens"] == 40
 
 
+UNTYPED_SSE_PREFIXES = [
+    pytest.param(b"id", id="bare-id"),
+    pytest.param(b"x-provider: mock", id="extension"),
+    pytest.param(b"x-provider", id="bare-extension"),
+    pytest.param(b"x.provider: mock", id="dotted-extension"),
+    pytest.param("séquence: mock".encode(), id="unicode-extension"),
+]
+SSE_USAGE = (
+    b'{"usage":{"prompt_tokens":100,"completion_tokens":50,'
+    b'"prompt_tokens_details":{"cached_tokens":40}}}'
+)
+
+
 @pytest.mark.parametrize("reset", [False, True], ids=["eof", "reset"])
-@pytest.mark.parametrize("field", [b"id", b"x-provider: mock"], ids=["bare-id", "extension"])
+@pytest.mark.parametrize("field", UNTYPED_SSE_PREFIXES)
 def test_untyped_sse_refusal_ignores_usage_in_comment(tmp_path, reset, field):
-    comment = (
-        b': {"usage":{"prompt_tokens":100,"completion_tokens":50,'
-        b'"prompt_tokens_details":{"cached_tokens":40}},"note":"caf\xc3\xa9"}\n\n'
-    )
-    refusal = b'data: {"error":{"message":"rate limited"}}\n\ndata: [DONE]\n\n'
+    comment = b": " + SSE_USAGE + b"\n\n"
+    refusal = b"data: rate limited\n\ndata: [DONE]\n\n"
     response = _sse_429([field + b"\n" + comment + refusal], reset, typed=False)
     attempt = _run_meter(tmp_path / "budget.jsonl", response, reset=reset)
     assert attempt["status"] == 429
@@ -279,16 +296,31 @@ def test_untyped_sse_refusal_ignores_usage_in_comment(tmp_path, reset, field):
 
 
 @pytest.mark.parametrize("reset", [False, True], ids=["eof", "reset"])
-def test_untyped_sse_keeps_usage_before_truncated_utf8(tmp_path, reset):
+@pytest.mark.parametrize("field", UNTYPED_SSE_PREFIXES)
+def test_untyped_sse_keeps_usage_before_truncated_utf8(tmp_path, reset, field):
     chunks = [
-        b'id\ndata: {"usage":{"prompt_tokens":100,"completion_tokens":50,'
-        b'"prompt_tokens_details":{"cached_tokens":40}}}\n\n',
+        field + b"\ndata: " + SSE_USAGE + b"\n\n",
         b'data: {"note":"caf\xc3',
     ]
     response = _sse_429(chunks, reset, typed=False)
     attempt = _run_meter(tmp_path / "budget.jsonl", response, reset=reset)
     assert attempt["cost_known"] is True and attempt["cost_usd"] == 0.000021
     assert attempt["usage"]["prompt_tokens_details"]["cached_tokens"] == 40
+
+
+@pytest.mark.parametrize("reset", [False, True], ids=["eof", "reset"])
+@pytest.mark.parametrize(
+    "frame",
+    [b": keep-alive\ndata: " + SSE_USAGE + b"\n", b": " + SSE_USAGE + b"\ndata: rate limited\n"],
+    ids=["usage-in-data", "usage-in-comment"],
+)
+def test_untyped_sse_ignores_usage_in_unfinished_frame(tmp_path, reset, frame):
+    response = _sse_429([b"x-provider: mock\n" + frame], reset, typed=False)
+    attempt = _run_meter(tmp_path / "budget.jsonl", response, reset=reset)
+    assert attempt["status"] == ("transport_error" if reset else 429)
+    assert attempt["usage"] is None
+    assert attempt["cost_known"] is not reset
+    assert attempt["cost_usd"] == pytest.approx(CHEAP_HOLD if reset else 0)
 
 
 @pytest.mark.parametrize(
@@ -377,6 +409,29 @@ def test_cap_accepts_exact_cent_sum(tmp_path, per_run):
     budget.reserve(0.20, {})
     assert Budget(path, limit).charged == budget.charged
     assert budget.charged == pytest.approx(0.80 if per_run else 0.30)
+
+
+@pytest.mark.parametrize("per_run", [False, True], ids=["global", "per-run"])
+def test_cap_rejects_overage_rounded_to_limit(tmp_path, per_run):
+    path = tmp_path / "budget.jsonl"
+    limit = 1 if per_run else 0.50
+    prior_entries = {}
+    if per_run:
+        prior = Budget(path, limit)
+        prior_id = prior.reserve(0.125, {})
+        prior.settle(prior_id, 0.125, {})
+        prior_entries[prior_id] = 0.125
+    budget = Budget(path, limit, run_limit=0.50 if per_run else None)
+    current_id = budget.reserve(0.25, {})
+    budget.settle(current_id, 0.25, {})
+
+    exhausted = "Pilot budget exhausted" if per_run else "Live budget exhausted"
+    with pytest.raises(ValueError, match=exhausted):
+        budget.reserve(math.nextafter(0.25, math.inf), {})
+
+    reopened = Budget(path, limit)
+    assert budget.entries == reopened.entries == {**prior_entries, current_id: 0.25}
+    assert budget.charged == reopened.charged == (0.375 if per_run else 0.25)
 
 
 def test_sub_picodollar_reservation_overage_halts_live_and_replayed_budget(tmp_path):
