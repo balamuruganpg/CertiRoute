@@ -231,14 +231,18 @@ def _looks_like_sse(received: bytearray, *, untyped: bool) -> bool:
         return True
     if not untyped:
         return False
-    # A terminal line may contain only a prefix of a standard field name.
-    partial = rb"(?:d|da|dat|e|ev|eve|even|i|r|re|ret|retr)(?:\r\n?|\n)?\Z"
+    # A terminal field prefix may be followed by empty lines.
+    partial = rb"(?:d|da|dat|e|ev|eve|even|i|r|re|ret|retr)[\r\n]*\Z"
     framing = re.search(rb"[\r\n](?:" + field + rb"|" + partial + rb")", start)
     if framing is None:
         return False
-    json_start = rb'"|\{\s*["}]|\[\s*(?:[\[\]{"0-9-]|true\b|false\b|null\b)'
+    json_start = rb'(?:"|\{\s*["}]|\[\s*(?:[\[\]{"0-9-]|true\b|false\b|null\b))'
     first_line, *following = re.split(rb"[\r\n]+", start[: framing.start()], maxsplit=1)
-    json_follows = bool(following and re.match(json_start, following[0].lstrip()))
+    # Standalone scalar lines can precede a structured JSON document.
+    scalar_line = rb"(?:true|false|null|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)[ \t]*[\r\n]\s*"
+    json_follows = bool(
+        following and re.match(rb"(?:" + scalar_line + rb")*" + json_start, following[0].lstrip())
+    )
     name, colon, _ = first_line.partition(b":")
     if re.match(json_start, start) is None:
         if colon or not json_follows:
@@ -249,20 +253,20 @@ def _looks_like_sse(received: bytearray, *, untyped: bool) -> bool:
         except (ValueError, RecursionError):
             return True
         return False
-    # A JSON value can appear in a field name, with a bare or decorated name
-    # requiring a complete data event to resolve the ambiguity.
+    # A JSON value can appear in a bare or decorated field name.
     try:
         text = name.decode("utf-8")
         _, end = json.JSONDecoder().raw_decode(text)
         load_response_json(text[:end])
     except (ValueError, RecursionError):
         return False
-    suffix = text[end:]
-    if colon and not suffix.strip(" \t"):
+    suffix = text[end:].lstrip(" \t")
+    if colon and not suffix:
         return True
-    if suffix.strip(" \t") and (not colon or not suffix.startswith((" ", "\t"))):
+    if json_follows or re.match(json_start, suffix.encode("utf-8")):
         return False
-    return not json_follows and next(iter_sse_data_payloads(received), None) is not None
+    # A data field identifies the framing even before its event is dispatched.
+    return re.search(rb"[\r\n]data(?:[:\r\n]|$)", start) is not None
 
 
 def _record_response(
@@ -385,17 +389,13 @@ def _journal_usd(value: object) -> float | None:
     return amount
 
 
-def _total_usd(amounts: Iterable[float]) -> float:
-    try:
-        return math.fsum(amounts)
-    except OverflowError:
-        # Entries are non-negative, so overflow still means the budget is exhausted.
-        return math.inf
+def _decimal_total_usd(amounts: Iterable[float]) -> Fraction:
+    return sum((Fraction(str(usd)) for usd in amounts), Fraction(0))
 
 
 def _exceeds_cap(amounts: Iterable[float], limit: float) -> bool:
     # Compare journal decimals directly so binary rounding cannot affect admission.
-    return sum(Fraction(str(usd)) for usd in amounts) > Fraction(str(float(limit)))
+    return _decimal_total_usd(amounts) > Fraction(str(float(limit)))
 
 
 def _quarantine_torn_tail(path: Path, raw: bytes, prefix_len: int) -> None:
@@ -535,7 +535,22 @@ class Budget:
 
     @property
     def charged(self) -> float:
-        return _total_usd(self.entries.values())
+        amounts = self.entries.values()
+        total = _decimal_total_usd(amounts)
+        # Report exact journal decimals when the public float can round-trip them.
+        try:
+            reported = float(total)
+        except OverflowError:
+            pass
+        else:
+            if Fraction(str(reported)) == total:
+                return reported
+        # Keep binary float summation for totals without an exact decimal round trip.
+        try:
+            return math.fsum(amounts)
+        except OverflowError:
+            # Entries are non-negative, so overflow means the budget is exhausted.
+            return math.inf
 
     def append(self, event: dict[str, Any]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
