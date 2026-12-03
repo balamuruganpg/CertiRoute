@@ -65,12 +65,18 @@ def _settle_token_usage(
         basis = "actual_usage_times_recorded_cache_prices"
     else:
         basis = "uncached_input_upper_bound"
+    rates = (spec["input"], spec.get("cached_input", spec["input"]), spec["output"])
+    if any(isinstance(rate, float) and not math.isfinite(rate) for rate in rates):
+        return None
+    # Round only the final amount, as for the reservation.
+    input_price, cached_price, output_price = (
+        Fraction(str(rate)) if isinstance(rate, float) else rate for rate in rates
+    )
     try:
-        cost = (
-            (prompt - cached) * spec["input"]
-            + cached * spec.get("cached_input", spec["input"])
-            + completion * spec["output"]
-        ) / 1e6
+        cost = float(
+            ((prompt - cached) * input_price + cached * cached_price + completion * output_price)
+            / 1_000_000
+        )
     except OverflowError:
         return None
     if not math.isfinite(cost):
@@ -223,20 +229,40 @@ def _looks_like_sse(received: bytearray, *, untyped: bool) -> bool:
     field = rb":|(?:data|event|id|retry)(?:[:\r\n]|$)"
     if re.match(field, start):
         return True
-    # An open frame may end with metadata or part of its first data field.
-    if not untyped or re.search(rb"[\r\n](?:" + field + rb"|(?:d|da|dat)\Z)", start) is None:
+    if not untyped:
         return False
-    if re.match(rb'"|\{\s*["}]|\[\s*(?:[\[\]{"0-9-]|true\b|false\b|null\b)', start) is None:
-        return True
-    # A complete JSON value before the first colon can itself be an extension name.
-    extension = re.match(rb"([^:\r\n]+):", start)
-    if extension is None:
+    # A terminal line may contain only a prefix of a standard field name.
+    partial = rb"(?:d|da|dat|e|ev|eve|even|i|r|re|ret|retr)(?:\r\n?|\n)?\Z"
+    framing = re.search(rb"[\r\n](?:" + field + rb"|" + partial + rb")", start)
+    if framing is None:
         return False
+    json_start = rb'"|\{\s*["}]|\[\s*(?:[\[\]{"0-9-]|true\b|false\b|null\b)'
+    first_line, *following = re.split(rb"[\r\n]+", start[: framing.start()], maxsplit=1)
+    json_follows = bool(following and re.match(json_start, following[0].lstrip()))
+    name, colon, _ = first_line.partition(b":")
+    if re.match(json_start, start) is None:
+        if colon or not json_follows:
+            return True
+        # A standalone number, boolean or null can precede another JSON document.
+        try:
+            load_response_json(name)
+        except (ValueError, RecursionError):
+            return True
+        return False
+    # A JSON value can appear in a field name, with a bare or decorated name
+    # requiring a complete data event to resolve the ambiguity.
     try:
-        load_response_json(extension[1])
+        text = name.decode("utf-8")
+        _, end = json.JSONDecoder().raw_decode(text)
+        load_response_json(text[:end])
     except (ValueError, RecursionError):
         return False
-    return True
+    suffix = text[end:]
+    if colon and not suffix.strip(" \t"):
+        return True
+    if suffix.strip(" \t") and (not colon or not suffix.startswith((" ", "\t"))):
+        return False
+    return not json_follows and next(iter_sse_data_payloads(received), None) is not None
 
 
 def _record_response(

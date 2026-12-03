@@ -296,7 +296,11 @@ SSE_USAGE = (
 
 
 @pytest.mark.parametrize("reset", [False, True], ids=["eof", "reset"])
-@pytest.mark.parametrize("field", UNTYPED_SSE_PREFIXES)
+@pytest.mark.parametrize(
+    "field",
+    UNTYPED_SSE_PREFIXES
+    + [b"[1]", b'["provider"]', b'"provider"', b"[true]", b"[{}]", b"[true]: mock", b"[{}]: mock"],
+)
 def test_untyped_sse_refusal_ignores_usage_in_comment(tmp_path, reset, field):
     comment = b": " + SSE_USAGE + b"\n\n"
     refusal = b"data: rate limited\n\ndata: [DONE]\n\n"
@@ -322,6 +326,20 @@ def test_untyped_sse_keeps_usage_before_truncated_utf8(tmp_path, reset, field):
 
 
 @pytest.mark.parametrize("reset", [False, True], ids=["eof", "reset"])
+@pytest.mark.parametrize("field", [b"[1]", b"[1] trace: mock", b"[1]: mock"])
+def test_untyped_sse_ignores_unfinished_usage_after_json_like_extension(tmp_path, reset, field):
+    chunks = [
+        field + b"\n",
+        b"data: " + SSE_USAGE + b"\n\n",
+        b'data: {"usage":{"prompt_tokens":40,"completion_tokens":0}}\ntrace: caf\xc3',
+    ]
+    response = _sse_429(chunks, reset, typed=False)
+    attempt = _run_meter(tmp_path / "budget.jsonl", response, reset=reset)
+    assert attempt["status"] == ("transport_error" if reset else 429)
+    assert attempt["cost_known"] is True and attempt["cost_usd"] == 0.000021
+
+
+@pytest.mark.parametrize("reset", [False, True], ids=["eof", "reset"])
 @pytest.mark.parametrize(
     "frame",
     [b": keep-alive\ndata: " + SSE_USAGE + b"\n", b": " + SSE_USAGE + b"\ndata: rate limited\n"],
@@ -339,8 +357,40 @@ def test_untyped_sse_ignores_usage_in_unfinished_frame(tmp_path, reset, frame):
 @pytest.mark.parametrize("reset", [False, True], ids=["eof", "reset"])
 @pytest.mark.parametrize(
     "last_line",
-    [b"data", b"data\n", b"data\n\n", b"id: 7", b"event: error", b"retry: 1000", b"dat"],
-    ids=["bare-data", "data-line", "data-frame", "id", "event", "retry", "partial-data"],
+    [
+        b"data",
+        b"data\n",
+        b"data\n\n",
+        b"id: 7",
+        b"event: error",
+        b"retry: 1000",
+        b"dat",
+        b"even",
+        b"e",
+        b"i",
+        b"retr",
+        b"dat\n",
+        b"event",
+        b"id",
+        b"retry",
+    ],
+    ids=[
+        "bare-data",
+        "data-line",
+        "data-frame",
+        "id",
+        "event",
+        "retry",
+        "partial-data",
+        "even",
+        "e",
+        "i",
+        "retr",
+        "partial-data-line",
+        "bare-event",
+        "bare-id",
+        "bare-retry",
+    ],
 )
 @pytest.mark.parametrize(
     "prefix", [b"x-provider: mock\n: ", b"x-provider: "], ids=["comment", "extension-value"]
@@ -376,6 +426,19 @@ def test_untyped_json_recovery_keeps_usage_before_truncated_utf8(
     assert attempt["status"] == ("transport_error" if reset else 429)
     assert attempt["cost_known"] is True and attempt["cost_usd"] == 0.000021
     assert attempt["usage"]["prompt_tokens_details"]["cached_tokens"] == 40
+
+
+@pytest.mark.parametrize("reset", [False, True], ids=["eof", "reset"])
+@pytest.mark.parametrize(
+    "first", [b"null", b"true", b"false", b"1", b"-1", b"0.25", b'"s"', b"{}", b"[]"]
+)
+@pytest.mark.parametrize("tail_prefix", [b"data: ", b""], ids=["data-line", "json-tail"])
+def test_untyped_json_recovery_keeps_usage_after_scalar(tmp_path, reset, first, tail_prefix):
+    chunks = [first + b"\n", SSE_USAGE + b"\n", tail_prefix + b'{"note":"caf\xc3']
+    response = _sse_429(chunks, reset, typed=False)
+    attempt = _run_meter(tmp_path / "budget.jsonl", response, reset=reset)
+    assert attempt["status"] == ("transport_error" if reset else 429)
+    assert attempt["cost_known"] is True and attempt["cost_usd"] == 0.000021
 
 
 @pytest.mark.parametrize(
@@ -577,6 +640,76 @@ def test_metered_reservation_obeys_decimal_cap(tmp_path, per_run, max_tokens, ca
 
     reopened = Budget(path, global_limit)
     assert reopened.entries == budget.entries
+    assert reopened.charged == budget.charged == expected
+
+
+@pytest.mark.parametrize("per_run", [False, True], ids=["global", "per-run"])
+@pytest.mark.parametrize(
+    "cap,admitted",
+    [
+        (0.0000900675, True),
+        (math.nextafter(0.0000900675, math.inf), True),
+        (math.nextafter(0.0000900675, 0), False),
+    ],
+    ids=["exact-cap", "higher-cap", "lower-cap"],
+)
+def test_metered_usage_allows_next_hold_at_decimal_cap(tmp_path, per_run, cap, admitted):
+    path = tmp_path / "budget.jsonl"
+    global_limit = 1 if per_run else cap
+    if per_run:
+        prior = Budget(path, global_limit)
+        prior.settle(prior.reserve(0.125, {}), 0.125, {})
+    budget = Budget(path, global_limit, run_limit=cap if per_run else None)
+    calls = []
+
+    def upstream(request):
+        calls.append(request)
+        if len(calls) == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [{"message": {"role": "assistant", "content": "Hi"}}],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 1},
+                },
+            )
+        return httpx.Response(503, content=b"{}")
+
+    spec = {"tier": "cheap", "model": "cheap-v1", **CHEAP_PRICES}
+    meter = MeteredTransport(httpx.MockTransport(upstream), budget, {"cheap.test": spec})
+
+    async def run():
+        async with httpx.AsyncClient(transport=meter) as client:
+
+            async def send():
+                return await client.post(
+                    "https://cheap.test/v1/chat/completions",
+                    json={"model": spec["model"], "messages": MESSAGES, "max_tokens": 5},
+                )
+
+            assert (await send()).status_code == 200
+            if admitted:
+                assert (await send()).status_code == 503
+            else:
+                before = path.read_bytes()
+                exhausted = "Pilot budget exhausted" if per_run else "Live budget exhausted"
+                with pytest.raises(ValueError, match=exhausted):
+                    await send()
+                assert path.read_bytes() == before
+
+    asyncio.run(run())
+    assert len(calls) == len(meter.calls) == (2 if admitted else 1)
+    first = meter.calls[0]
+    assert first["cost_known"] is True and first["cost_usd"] == 0.00000105
+    assert first["reserved_usd"] == 0.0000890175
+    if admitted:
+        second = meter.calls[1]
+        assert second["cost_known"] is False
+        assert second["cost_usd"] == second["reserved_usd"] == 0.0000890175
+    run_total = 0.0000900675 if admitted else 0.00000105
+    reopened = Budget(path, global_limit)
+    assert reopened.entries == budget.entries
+    assert math.fsum(reopened.entries[attempt["id"]] for attempt in meter.calls) == run_total
+    expected = (0.1250900675 if admitted else 0.12500105) if per_run else run_total
     assert reopened.charged == budget.charged == expected
 
 
