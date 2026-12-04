@@ -647,6 +647,56 @@ def test_untyped_json_recovery_keeps_usage_after_two_scalars(tmp_path, reset, se
             True,
             id="round16-digit-led-bracket-label",
         ),
+        pytest.param(
+            [
+                b'"provider"[1]"west"-trace: mock\n',
+                b"data: " + SSE_USAGE + b"\n\n",
+                b"data: " + SSE_LATER_USAGE + b"\n",
+            ],
+            True,
+            False,
+            id="round17-quoted-suffix-after-bracket",
+        ),
+        pytest.param(
+            [b"[1]\n[2]-trace: " + SSE_USAGE + b"\n", b"eve\r\n\r: keepalive\n"],
+            False,
+            False,
+            id="round17-bare-extension-before-keepalive",
+        ),
+        pytest.param(
+            [b"[1]\n[2]\n[3]: mock\n", b"data: " + SSE_USAGE + b"\n"],
+            False,
+            False,
+            id="round17-two-bare-extensions",
+        ),
+        *[
+            pytest.param(
+                [prefix + b"\n", b'data: {"note":"caf\xc3'],
+                True,
+                False,
+                id=f"round17-{case}",
+            )
+            for prefix, case in [
+                (b'null "label" ' + SSE_USAGE + b" null", "trailing-scalar"),
+                (b"-0.5 " + SSE_USAGE, "single-numeric-scalar"),
+                (b'null "label" [' + SSE_USAGE, "incomplete-array"),
+            ]
+        ],
+        *[
+            pytest.param(
+                [prefix + b"\n", b": " + SSE_USAGE + b"\n\n", SSE_TEXT_REFUSAL],
+                False,
+                True,
+                id=f"round17-{case}",
+            )
+            for prefix, case in [
+                (b'["region:eu"][2]-trace', "internal-colon-before-adjacent-bracket"),
+                (b"[2-west]: mock", "leading-digit-led-bracket-label"),
+                (b'"provider"[2-west]"-trace: mock', "digit-led-label-before-open-quote"),
+                (b'"provider"[2:"west"]-trace', "internal-colon-in-digit-led-label"),
+                (b'["region:eu"]', "bare-internal-colon-metadata"),
+            ]
+        ],
     ],
 )
 def test_untyped_429_settlement(tmp_path, reset, chunks, has_usage, complete_refusal):
