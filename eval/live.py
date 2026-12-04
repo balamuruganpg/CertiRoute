@@ -238,9 +238,7 @@ def _has_json_scalar_sequence(line: bytes | bytearray, *, json_follows: bool) ->
             fragment = text[index:]
             if scalars and fragment.startswith("[") and _closed_bracket_label_end(fragment) is None:
                 # An open array can still contain a complete structured document.
-                return any(
-                    isinstance(item, (dict, list)) for item in iter_json_documents(fragment)
-                )
+                return any(isinstance(item, (dict, list)) for item in iter_json_documents(fragment))
             return False
         load_response_json(text[index:end])
         if isinstance(value, (dict, list)):
@@ -269,9 +267,7 @@ def _closed_bracket_label_end(text: str) -> int | None:
     return None
 
 
-def _json_field_suffix(
-    line: bytes | bytearray, json_start: bytes
-) -> tuple[str, set[str], bool]:
+def _json_field_suffix(line: bytes | bytearray, json_start: bytes) -> tuple[str, set[str], bool]:
     """Read past JSON-looking prefixes and track separators in metadata."""
     name, colon, value = line.partition(b":")
     text = name.decode("utf-8") + (colon + value).decode("utf-8", "surrogateescape")
