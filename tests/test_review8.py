@@ -845,6 +845,55 @@ def test_untyped_json_recovery_keeps_usage_after_two_scalars(tmp_path, reset, se
                 (b'null "label"[', "adjacent-to-string"),
             ]
         ],
+        *[
+            pytest.param(
+                [prefix + b"\n: " + SSE_USAGE + b"\n\n" + SSE_TEXT_REFUSAL],
+                False,
+                True,
+                id=f"round19-01-open-{decoration}",
+            )
+            for prefix, decoration in [
+                (b'[1]"eu""-trace: mock', "quote"),
+                (b'[1]"eu"[-trace: mock', "bracket"),
+            ]
+        ],
+        pytest.param(
+            [b'[1]"eu""-trace: mock\ndata: ' + SSE_USAGE + b"\n\ndata: " + SSE_LATER_USAGE + b"\n"],
+            True,
+            False,
+            id="round19-01-dispatched-then-open-event",
+        ),
+        *[
+            pytest.param([prefix, b'data: {"note":"west'], True, False, id=f"round19-{case}")
+            for prefix, case in [
+                (b'null "label" ' + SSE_USAGE + b' "\\u00\n', "02-unicode-escape"),
+                (b"{} 0" + SSE_USAGE + b"\n", "04-adjacent-usage"),
+                (b'null []{} {"report":' + SSE_USAGE + b"\n", "04-adjacent-containers"),
+                (b"null[][\n" + SSE_USAGE + b"\n", "04-adjacent-open-array"),
+                (SSE_USAGE + b"0\n", "08-adjacent-trailing-scalar"),
+                (b'null "label" [\n' + SSE_USAGE + b', "west]\n', "09-bracket-in-open-string"),
+            ]
+        ],
+        *[
+            pytest.param([body], False, False, id=f"round19-{case}")
+            for body, case in [
+                (b'{"region":2}\nx-trace: mock\n: ' + SSE_USAGE + b"\n", "03-later-extension"),
+                (b'["region:eu"]\n[3]\n: ' + SSE_USAGE + b"\n\ndat", "05-partial-data"),
+                (b'["region:eu"]\n: ' + SSE_USAGE + b"\n\neve", "05-partial-event"),
+                (b'[1]"west"\n[3]: mock\ndata: ' + SSE_USAGE + b"\n", "06-bare-prefixes"),
+                (
+                    b'[1]"west"\n{"region":2}\n: ' + SSE_USAGE + b"\n\nid: 1\n",
+                    "06-bare-prefixes-before-comment",
+                ),
+                (
+                    b'[1]\n"west"[2:eu] ' + SSE_USAGE + b"\n: keepalive\n",
+                    "07-quoted-prefix-before-label",
+                ),
+                (b"[1]\nid: 7\n2 west: " + SSE_USAGE + b"\n: keepalive\n", "10-after-id"),
+                (b"[1]\nevent\n2 west: " + SSE_USAGE + b"\n: keepalive\n", "10-after-bare-event"),
+                (b"[1-west]\n[3]: mock\ndata: " + SSE_USAGE + b"\n", "11-bare-digit-led-label"),
+            ]
+        ],
     ],
 )
 def test_untyped_429_settlement(tmp_path, reset, chunks, has_usage, complete_refusal):
