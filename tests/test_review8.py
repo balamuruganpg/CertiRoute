@@ -296,6 +296,7 @@ SSE_USAGE = (
 )
 SSE_LATER_USAGE = b'{"usage":{"prompt_tokens":40,"completion_tokens":0}}'
 SSE_TEXT_REFUSAL = b"data: rate limited\n\ndata: [DONE]\n\n"
+TRUNCATED_DATA_LINE = b'data: {"note":"caf\xc3'
 DECORATED_SSE_FIELDS = [b"[1] trace", b"[1]trace: mock", b'"provider"-trace: mock']
 
 
@@ -695,6 +696,153 @@ def test_untyped_json_recovery_keeps_usage_after_two_scalars(tmp_path, reset, se
                 (b'"provider"[2-west]"-trace: mock', "digit-led-label-before-open-quote"),
                 (b'"provider"[2:"west"]-trace', "internal-colon-in-digit-led-label"),
                 (b'["region:eu"]', "bare-internal-colon-metadata"),
+            ]
+        ],
+        pytest.param(
+            [
+                b'[1]"west"-trace: mock\ndata: '
+                + SSE_USAGE
+                + b"\n\ndata: "
+                + SSE_LATER_USAGE
+                + b"\n"
+            ],
+            True,
+            False,
+            id="round18-01-leading-array-quoted-suffix",
+        ),
+        *[
+            pytest.param(
+                [prefix + b"\n: " + SSE_USAGE + b"\n\n" + SSE_TEXT_REFUSAL],
+                False,
+                True,
+                id=f"round18-01-leading-label-{case}",
+            )
+            for prefix, case in [
+                (b'[2-west]"eu"-trace: mock', "closed-quote"),
+                (b'[2-west]"eu""-trace: mock', "open-second-quote"),
+            ]
+        ],
+        pytest.param(
+            [b"[1]\nevent\n[2]-trace: " + SSE_USAGE + b"\n: keepalive\n"],
+            False,
+            False,
+            id="round18-02-sibling-before-extension",
+        ),
+        pytest.param(
+            [b'null "label" ' + SSE_USAGE + b' "west\n', TRUNCATED_DATA_LINE],
+            True,
+            False,
+            id="round18-03-truncated-trailing-string",
+        ),
+        *[
+            pytest.param(
+                [prefix + b"\n: " + SSE_USAGE + b"\n\n" + SSE_TEXT_REFUSAL],
+                False,
+                True,
+                id=f"round18-04-member-colon-{case}",
+            )
+            for prefix, case in [
+                (b'[{"region":"eu"}][2]-trace', "array"),
+                (b'{"region":2}', "object"),
+                (b'[2]{"region":2}-trace: mock', "leading-array-before-object"),
+            ]
+        ],
+        pytest.param(
+            [b"[] 0 " + SSE_USAGE + b"\n", TRUNCATED_DATA_LINE],
+            True,
+            False,
+            id="round18-05-structured-metadata-before-scalar",
+        ),
+        pytest.param(
+            [b'null "label" {"report":' + SSE_USAGE + b"\n", TRUNCATED_DATA_LINE],
+            True,
+            False,
+            id="round18-06-usage-in-open-object",
+        ),
+        *[
+            pytest.param(
+                [prefix + b"\n[3]\n: " + SSE_USAGE + b"\n\n" + SSE_TEXT_REFUSAL],
+                False,
+                True,
+                id=f"round18-07-bare-line-after-{case}",
+            )
+            for prefix, case in [
+                (b'["region:eu"][2]-trace', "decorated-array"),
+                (b'"provider"[2:"west"]-trace', "digit-led-label"),
+                (b'["region:eu"]', "undecorated-array"),
+            ]
+        ],
+        *[
+            pytest.param(
+                [prefix + b"\n: " + SSE_USAGE + b"\n\nevent: error\n"],
+                False,
+                False,
+                id=f"round18-08-comment-and-sibling-after-{case}",
+            )
+            for prefix, case in [
+                (b'["region:eu"]', "undecorated-array"),
+                (b'"provider"[2:"west"]-trace', "digit-led-label"),
+            ]
+        ],
+        *[
+            pytest.param(
+                [b"[1]\n" + bare + b"\n[3]: mock\ndata: " + SSE_USAGE + b"\n"],
+                False,
+                False,
+                id=f"round18-09-bare-{case}-before-extension",
+            )
+            for bare, case in [
+                (b"[2]\nx-trace", "plain-name"),
+                (b'[2]"west"', "adjacent-prefixes"),
+                (b"[2-west]", "digit-led-label"),
+            ]
+        ],
+        *[
+            pytest.param(
+                [b"[1]\n[2:west]\n" + tail],
+                False,
+                False,
+                id=f"round18-10-later-label-colon-before-{case}",
+            )
+            for tail, case in [
+                (b": " + SSE_USAGE + b"\n\n", "comment"),
+                (b"[3]: mock\ndata: " + SSE_USAGE + b"\n", "open-data"),
+            ]
+        ],
+        pytest.param(
+            [b"[1]\n[2:west] " + SSE_USAGE + b"\n: keepalive\n"],
+            False,
+            False,
+            id="round18-10-later-label-colon-before-extension-usage",
+        ),
+        *[
+            pytest.param(
+                [document + b" " + scalar + b"\n", TRUNCATED_DATA_LINE],
+                True,
+                False,
+                id=f"round18-11-trailing-{case}",
+            )
+            for document, scalar, case in [
+                (SSE_USAGE, b"0", "zero"),
+                (b"[" + SSE_USAGE + b"]", b"0", "zero-after-array"),
+                (SSE_USAGE, b"-0.5", "decimal"),
+                (SSE_USAGE, b"2.5e1", "exponent"),
+                (SSE_USAGE, b"true", "true"),
+                (SSE_USAGE, b"false", "false"),
+                (SSE_USAGE, b"null", "null"),
+            ]
+        ],
+        *[
+            pytest.param(
+                [prefix + SSE_USAGE + b"\n", TRUNCATED_DATA_LINE],
+                True,
+                False,
+                id=f"round18-12-open-array-{case}",
+            )
+            for prefix, case in [
+                (b'null "label" [\n', "line-break"),
+                (b"[] 0 [", "after-structured-metadata"),
+                (b'null "label"[', "adjacent-to-string"),
             ]
         ],
     ],

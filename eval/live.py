@@ -267,7 +267,57 @@ def _closed_bracket_label_end(text: str) -> int | None:
     return None
 
 
-def _json_field_suffix(line: bytes | bytearray, json_start: bytes) -> tuple[str, set[str], bool]:
+def _has_usage_document(document: object) -> bool:
+    payloads = document if isinstance(document, list) else (document,)
+    return any(isinstance(payload, dict) and "usage" in payload for payload in payloads)
+
+
+def _has_leading_json_usage(prefix: bytes | bytearray) -> bool:
+    """Look for complete usage in the JSON values before SSE-looking framing."""
+    text, _ = utf_8_decode(prefix, "strict", False)
+    text = text.rstrip(" \t\r\n")
+    decoder = json.JSONDecoder()
+    index = 0
+    has_usage = False
+    adjacent = False
+    while index < len(text):
+        try:
+            value, end = decoder.raw_decode(text, index)
+        except json.JSONDecodeError as error:
+            fragment = text[index:]
+            if re.match(r'\{\s*(?:"|$)', fragment) or (
+                fragment.startswith("[") and _closed_bracket_label_end(fragment) is None
+            ):
+                # JSON recovery can still read a closed document inside an open container.
+                return (has_usage and not adjacent) or any(
+                    _has_usage_document(item) for item in iter_json_documents(fragment)
+                )
+            return has_usage and (
+                error.msg == "Unterminated string starting at"
+                or any(token.startswith(fragment) for token in ("true", "false", "null", "-"))
+            )
+        if adjacent:
+            return False
+        load_response_json(text[index:end])
+        has_usage = has_usage or _has_usage_document(value)
+        if end == len(text):
+            return has_usage
+        index = end
+        while text[index] in " \t\r\n":
+            index += 1
+        adjacent = end == index
+        if adjacent and text[index] not in "[{":
+            return (
+                has_usage
+                and type(value) in (int, float)
+                and re.fullmatch(r"\.|[eE][+-]?", text[end:]) is not None
+            )
+    return False
+
+
+def _json_field_suffix(
+    line: bytes | bytearray, json_start: bytes, *, member_colons: bool = False
+) -> tuple[str, set[str], bool]:
     """Read past JSON-looking prefixes and track separators in metadata."""
     name, colon, value = line.partition(b":")
     text = name.decode("utf-8") + (colon + value).decode("utf-8", "surrogateescape")
@@ -291,17 +341,21 @@ def _json_field_suffix(line: bytes | bytearray, json_start: bytes) -> tuple[str,
                 raise
             end = label_end
             bracket_label = True
+            if member_colons and first and ":" in suffix[:end]:
+                # A colon in a non-JSON label starts the field value.
+                return suffix[end:].lstrip(" \t"), adjacent, True
             internal_colon = internal_colon or ":" in suffix[:end]
         else:
             if first:
                 load_response_json(suffix[:end].encode("utf-8"))
-            internal_colon = internal_colon or any(
-                ":" in string[0] for string in re.finditer(r'"(?:[^"\\]|\\.)*"', suffix[:end])
+            internal_colon = internal_colon or (
+                ":" in suffix[:end]
+                if member_colons
+                else any(
+                    ":" in string[0] for string in re.finditer(r'"(?:[^"\\]|\\.)*"', suffix[:end])
+                )
             )
-            payloads = document if isinstance(document, list) else (document,)
-            has_usage = has_usage or any(
-                isinstance(payload, dict) and "usage" in payload for payload in payloads
-            )
+            has_usage = has_usage or _has_usage_document(document)
         if not first:
             adjacent.add(suffix[0])
         first = False
@@ -309,7 +363,7 @@ def _json_field_suffix(line: bytes | bytearray, json_start: bytes) -> tuple[str,
     return suffix, adjacent, internal_colon and not has_usage
 
 
-def _looks_like_sse(received: bytearray, *, untyped: bool) -> bool:
+def _looks_like_sse(received: bytearray, *, untyped: bool, rate_limited: bool) -> bool:
     start = received.removeprefix(BOM_UTF8).lstrip()
     field = rb":|(?:data|event|id|retry)(?:[:\r\n]|$)"
     if re.match(field, start):
@@ -322,7 +376,14 @@ def _looks_like_sse(received: bytearray, *, untyped: bool) -> bool:
     if framing is None:
         return False
     json_start = rb'(?:"|\{\s*["}]|\[\s*(?:[\[\]{"0-9-]|true\b|false\b|null\b))'
-    first_line, *following = re.split(rb"[\r\n]+", start[: framing.start()], maxsplit=1)
+    prefix = start[: framing.start()]
+    first_line, *following = re.split(rb"[\r\n]+", prefix, maxsplit=1)
+    if rate_limited:
+        try:
+            if _has_leading_json_usage(prefix):
+                return False
+        except (ValueError, RecursionError):
+            pass
     scalar = rb"(?:true|false|null|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)"
     spaced_scalar = scalar + rb"[ \t]+"
     json_follows = bool(
@@ -344,35 +405,46 @@ def _looks_like_sse(received: bytearray, *, untyped: bool) -> bool:
             return True
         return False
     try:
-        suffix, adjacent, metadata_colon = _json_field_suffix(first_line, json_start)
+        suffix, adjacent, metadata_colon = _json_field_suffix(
+            first_line, json_start, member_colons=rate_limited
+        )
     except (ValueError, RecursionError):
         return False
-    if ":" in suffix and (not adjacent or "[" in adjacent or suffix.startswith(":")):
+    leading_bracket = rate_limited and first_line.startswith(b"[")
+    if ":" in suffix and (
+        not adjacent or "[" in adjacent or leading_bracket or suffix.startswith(":")
+    ):
         # Later SSE framing also corroborates a decorated extension with a value.
         return True
     data_field = rb"data(?:[:\r\n]|$)"
+    data_framing = re.search(rb"[\r\n]" + data_field, start) is not None
+    if rate_limited and metadata_colon:
+        sibling = rb"[\r\n](?:event|id|retry)(?:[:\r\n]|$)"
+        if data_framing or (re.search(rb"[\r\n]:", start) and re.search(sibling, start)):
+            return True
     if adjacent or (not suffix and b":" in first_line):
         # A colon in JSON-looking metadata can separate an SSE field.
-        return (
-            metadata_colon
-            and not json_follows
-            and re.search(rb"[\r\n]" + data_field, start) is not None
-        )
-    if following:
+        return metadata_colon and not json_follows and data_framing
+    if following or rate_limited:
         # An extension after any number of bare lines can supply the separator.
-        for line in following[0].splitlines():
+        lookahead = start[len(first_line) :] if rate_limited else following[0]
+        for line in lookahead.splitlines():
             line = line.lstrip()
-            if not line:
+            if rate_limited and re.match(data_field, line):
+                break
+            if not line or (rate_limited and (b":" not in line or re.match(field, line))):
                 continue
             if re.match(json_start, line) is None:
                 if b":" in line and not re.match(spaced_scalar, line):
                     return True
                 break
             try:
-                next_suffix, next_adjacent, _ = _json_field_suffix(line, json_start)
+                next_suffix, next_adjacent, next_metadata_colon = _json_field_suffix(
+                    line, json_start, member_colons=rate_limited
+                )
             except (ValueError, RecursionError):
                 break
-            if ":" in next_suffix:
+            if ":" in next_suffix or (rate_limited and next_metadata_colon):
                 return True
             if next_adjacent or b":" in line:
                 break
@@ -393,7 +465,9 @@ def _record_response(
     """Record usage and report whether a refusal body arrived complete."""
     content_type = response.headers.get("content-type", "")
     media_type = content_type.partition(";")[0].strip().lower()
-    if media_type == "text/event-stream" or _looks_like_sse(received, untyped=not media_type):
+    if media_type == "text/event-stream" or _looks_like_sse(
+        received, untyped=not media_type, rate_limited=response.status_code == 429
+    ):
         return _record_sse_response(event, received, spec, host)
     # An interrupted read can still have received the entire JSON object.
     try:
