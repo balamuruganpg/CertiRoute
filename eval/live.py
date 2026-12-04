@@ -224,6 +224,50 @@ def _record_sse_response(
     return complete
 
 
+def _has_json_scalar_sequence(line: bytes | bytearray, *, json_follows: bool) -> bool:
+    """Recognize leading scalars separated by spaces before a JSON document."""
+    decoder = json.JSONDecoder()
+    text = line.decode("utf-8").rstrip(" \t")
+    separator = re.compile(r"[ \t]+")
+    index = scalars = 0
+    while index < len(text):
+        value, end = decoder.raw_decode(text, index)
+        load_response_json(text[index:end])
+        if isinstance(value, (dict, list)):
+            return scalars >= 2 and end == len(text)
+        scalars += 1
+        if end == len(text):
+            return scalars >= 2 and json_follows
+        gap = separator.match(text, end)
+        if gap is None:
+            return False
+        index = gap.end()
+    return False
+
+
+def _json_field_suffix(line: bytes | bytearray, json_start: bytes) -> tuple[str, str]:
+    """Read past JSON-looking prefixes before looking for a field separator."""
+    name, colon, value = line.partition(b":")
+    text = name.decode("utf-8") + (colon + value).decode("utf-8", "surrogateescape")
+    decoder = json.JSONDecoder()
+    _, end = decoder.raw_decode(text)
+    load_response_json(text[:end].encode("utf-8"))
+    suffix = text[end:].lstrip(" \t")
+    adjacent_start = ""
+    while re.match(json_start, suffix.encode("utf-8", "surrogateescape")):
+        adjacent_start = suffix[0]
+        try:
+            _, end = decoder.raw_decode(suffix)
+        except json.JSONDecodeError:
+            # A closed bracket label can start like JSON, as in [2-west]: value.
+            label = re.match(r"\[[^\]]*\](?=[^:]*:)", suffix)
+            if label is None:
+                raise
+            end = label.end()
+        suffix = suffix[end:].lstrip(" \t")
+    return suffix, adjacent_start
+
+
 def _looks_like_sse(received: bytearray, *, untyped: bool) -> bool:
     start = received.removeprefix(BOM_UTF8).lstrip()
     field = rb":|(?:data|event|id|retry)(?:[:\r\n]|$)"
@@ -238,42 +282,45 @@ def _looks_like_sse(received: bytearray, *, untyped: bool) -> bool:
         return False
     json_start = rb'(?:"|\{\s*["}]|\[\s*(?:[\[\]{"0-9-]|true\b|false\b|null\b))'
     first_line, *following = re.split(rb"[\r\n]+", start[: framing.start()], maxsplit=1)
-    # Scalars can share a line before a structured JSON document.
     scalar = rb"(?:true|false|null|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)"
     json_follows = bool(
         following
         and re.match(rb"(?:" + scalar + rb"[ \t\r\n]+)*" + json_start, following[0].lstrip())
     )
-    name, colon, value = first_line.partition(b":")
-    if re.match(json_start, start) is None:
-        if colon or not json_follows:
-            return True
-        if re.fullmatch(scalar + rb"(?:[ \t]+" + scalar + rb")+[ \t]*", name):
-            name = b"[" + b",".join(name.split()) + b"]"
+    if re.match(rb'(?:"|' + scalar + rb"[ \t]+)", first_line):
         try:
-            load_response_json(name)
+            if _has_json_scalar_sequence(first_line, json_follows=json_follows):
+                return False
+        except (ValueError, RecursionError):
+            pass
+    if re.match(json_start, start) is None:
+        if b":" in first_line or not json_follows:
+            return True
+        try:
+            load_response_json(first_line)
         except (ValueError, RecursionError):
             return True
         return False
-    # Decode the JSON prefix before interpreting colons inside it as field separators.
-    decoder = json.JSONDecoder()
     try:
-        text = name.decode("utf-8") + (colon + value).decode("utf-8", "surrogateescape")
-        _, end = decoder.raw_decode(text)
-        load_response_json(text[:end].encode("utf-8"))
-        suffix = text[end:].lstrip(" \t")
-        adjacent_json = False
-        while re.match(json_start, suffix.encode("utf-8", "surrogateescape")):
-            adjacent_json = True
-            _, end = decoder.raw_decode(suffix)
-            suffix = suffix[end:].lstrip(" \t")
+        suffix, adjacent_start = _json_field_suffix(first_line, json_start)
     except (ValueError, RecursionError):
         return False
-    if suffix.startswith(":"):
+    if ":" in suffix and (not adjacent_start or adjacent_start == "[" or suffix.startswith(":")):
+        # Later SSE framing also corroborates a decorated extension with a value.
         return True
-    if adjacent_json or (":" not in suffix and (colon or json_follows)):
+    if adjacent_start or (not suffix and b":" in first_line):
         return False
-    # A decorated name remains an extension even when the next line looks like JSON.
+    if json_follows:
+        # After a bare extension, another JSON-looking field can supply the separator.
+        next_line = re.split(rb"[\r\n]", following[0].lstrip(), maxsplit=1)[0]
+        if re.match(json_start, next_line) is None:
+            return False
+        try:
+            next_suffix, _ = _json_field_suffix(next_line, json_start)
+        except (ValueError, RecursionError):
+            return False
+        if ":" not in next_suffix:
+            return False
     data_field = rb"data(?:[:\r\n]|$)"
     if suffix:
         data_field = rb"(?:" + data_field + rb"|" + terminal_field + rb")"

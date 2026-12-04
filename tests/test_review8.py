@@ -294,6 +294,8 @@ SSE_USAGE = (
     b'{"usage":{"prompt_tokens":100,"completion_tokens":50,'
     b'"prompt_tokens_details":{"cached_tokens":40}}}'
 )
+SSE_LATER_USAGE = b'{"usage":{"prompt_tokens":40,"completion_tokens":0}}'
+SSE_TEXT_REFUSAL = b"data: rate limited\n\ndata: [DONE]\n\n"
 DECORATED_SSE_FIELDS = [b"[1] trace", b"[1]trace: mock", b'"provider"-trace: mock']
 
 
@@ -568,9 +570,86 @@ def test_untyped_json_recovery_keeps_usage_after_two_scalars(tmp_path, reset, se
             True,
             id="colon-in-extension-comment",
         ),
+        pytest.param(
+            [
+                b'"provider"[1]-trace: mock\ndata: '
+                + SSE_USAGE
+                + b"\n\ndata: "
+                + SSE_LATER_USAGE
+                + b"\n"
+            ],
+            True,
+            False,
+            id="round16-decoration-after-json-bracket",
+        ),
+        *[
+            pytest.param(
+                [b"[1]-trace: " + SSE_USAGE + b"\n", tail],
+                False,
+                False,
+                id=f"round16-extension-then-{field}",
+            )
+            for tail, field in [
+                (b"eve\r\n\r: keepalive\n", "partial-field-and-keepalive"),
+                (b"id: 7\n\n", "id"),
+                (b"event: error\n\n", "event"),
+                (b"retry: 750\n\n", "retry"),
+            ]
+        ],
+        *[
+            pytest.param(
+                [*prefix, b'data: {"note":"caf\xc3'], True, False, id=f"round16-scalars-{case}"
+            )
+            for prefix, case in [
+                ([b'null "label"\n', SSE_USAGE + b"\n"], "quoted-second"),
+                ([b"null false " + SSE_USAGE + b"\n"], "object-on-same-line"),
+            ]
+        ],
+        *[
+            pytest.param(
+                [prefix + b"data: " + SSE_USAGE + ending],
+                dispatched,
+                False,
+                id=f"round16-bare-first-{field}-{event}",
+            )
+            for prefix, field in [
+                (b"[1]\n[3] trace: mock\n", "array"),
+                (b"[1] trace\n[3]: mock\n", "decorated"),
+            ]
+            for ending, dispatched, event in [
+                (b"\n", False, "open"),
+                (b"\n\n", True, "dispatched"),
+                (b"\n\ndata: " + SSE_LATER_USAGE + b"\n", True, "dispatched-then-open"),
+            ]
+        ],
+        *[
+            pytest.param(
+                [prefix + b"\n: " + SSE_USAGE + b"\n\n" + SSE_TEXT_REFUSAL],
+                False,
+                True,
+                id=f"round16-internal-colon-{field}",
+            )
+            for prefix, field in [
+                (b'["region:eu"]-trace', "array"),
+                (b'"region:eu"-trace', "string"),
+                (b'{"region":"eu:west"}-trace', "object"),
+            ]
+        ],
+        pytest.param(
+            [b'["region:eu"]-trace\ndata: ' + SSE_USAGE + b"\n"],
+            False,
+            False,
+            id="round16-internal-colon-open-event",
+        ),
+        pytest.param(
+            [b'"provider"[2-west]: mock\n: ' + SSE_USAGE + b"\n\n" + SSE_TEXT_REFUSAL],
+            False,
+            True,
+            id="round16-digit-led-bracket-label",
+        ),
     ],
 )
-def test_round15_untyped_429_settlement(tmp_path, reset, chunks, has_usage, complete_refusal):
+def test_untyped_429_settlement(tmp_path, reset, chunks, has_usage, complete_refusal):
     path = tmp_path / "budget.jsonl"
     attempt = _run_meter(path, _sse_429(chunks, reset, typed=False), reset=reset)
     status = "transport_error" if reset and not complete_refusal else 429
