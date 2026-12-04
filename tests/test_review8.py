@@ -504,6 +504,97 @@ def test_untyped_json_recovery_keeps_usage_after_two_scalars(tmp_path, reset, se
     assert attempt["cost_known"] is True and attempt["cost_usd"] == 0.000021
 
 
+@pytest.mark.parametrize("reset", [False, True], ids=["eof", "reset"])
+@pytest.mark.parametrize(
+    "chunks,has_usage,complete_refusal",
+    [
+        pytest.param(
+            [
+                b'"provider"[1]: mock\n: '
+                + SSE_USAGE
+                + b"\n\ndata: rate limited\n\ndata: [DONE]\n\n"
+            ],
+            False,
+            True,
+            id="bracket-decoration-comment",
+        ),
+        pytest.param(
+            [
+                b'"provider"[1]: mock\ndata: ' + SSE_USAGE + b"\n\n"
+                b'data: {"usage":{"prompt_tokens":40,"completion_tokens":0}}\n'
+            ],
+            True,
+            False,
+            id="bracket-decoration-open-event",
+        ),
+        *[
+            pytest.param([b"[1]-trace: " + SSE_USAGE + b"\n", tail], False, False, id=case)
+            for tail, case in [
+                (b"da\r\n\r", "partial-da"),
+                (b"ev\r\n\n", "partial-ev"),
+                (b"re\n\n", "partial-re"),
+            ]
+        ],
+        *[
+            pytest.param(
+                [prefix, SSE_USAGE + b"\n", b'data: {"note":"caf\xc3'], True, False, id=case
+            )
+            for prefix, case in [
+                (b"null false\n", "same-line-first-scalars"),
+                (b"null\nfalse 0\n", "same-line-later-scalars"),
+                (b'"label" null\n', "same-line-string-scalar-control"),
+            ]
+        ],
+        *[
+            pytest.param(
+                [b"[1] trace: mock\n" + second + b"\ndata: " + SSE_USAGE + ending],
+                dispatched,
+                False,
+                id=f"{field}-{event}",
+            )
+            for second, field in [
+                (b"[2]: mock", "second-extension"),
+                (b"[2]", "bare-second-extension"),
+            ]
+            for ending, dispatched, event in [(b"\n", False, "open"), (b"\n\n", True, "dispatched")]
+        ],
+        pytest.param(
+            [
+                b'["region:eu"]-trace: mock\n: '
+                + SSE_USAGE
+                + b"\n\ndata: rate limited\n\ndata: [DONE]\n\n"
+            ],
+            False,
+            True,
+            id="colon-in-extension-comment",
+        ),
+    ],
+)
+def test_round15_untyped_429_settlement(tmp_path, reset, chunks, has_usage, complete_refusal):
+    path = tmp_path / "budget.jsonl"
+    attempt = _run_meter(path, _sse_429(chunks, reset, typed=False), reset=reset)
+    status = "transport_error" if reset and not complete_refusal else 429
+    known = has_usage or status == 429
+    cost = 0.000021 if has_usage else (0 if known else CHEAP_HOLD)
+    usage = json.loads(SSE_USAGE)["usage"] if has_usage else None
+
+    assert attempt["status"] == status
+    if reset:
+        assert attempt["http_status"] == 429
+    assert attempt["reserved_usd"] == CHEAP_HOLD
+    assert attempt["usage"] == usage
+    assert attempt["cost_known"] is known
+    assert attempt["cost_usd"] == cost
+    reserve, settle = map(json.loads, path.read_bytes().splitlines())
+    assert reserve["event"] == "reserve" and reserve["usd"] == CHEAP_HOLD
+    assert reserve["id"] == settle["id"] == attempt["id"]
+    assert settle["event"] == "settle"
+    assert settle["status"] == status
+    assert settle["usage"] == usage
+    assert settle["cost_known"] is known
+    assert settle["usd"] == cost
+
+
 @pytest.mark.parametrize(
     "body,reset,known,cost",
     [

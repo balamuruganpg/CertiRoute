@@ -231,42 +231,53 @@ def _looks_like_sse(received: bytearray, *, untyped: bool) -> bool:
         return True
     if not untyped:
         return False
-    # A terminal field prefix may be followed by empty lines.
-    partial = rb"(?:d|da|dat|e|ev|eve|even|i|r|re|ret|retr)[\r\n]*\Z"
-    framing = re.search(rb"[\r\n](?:" + field + rb"|" + partial + rb")", start)
+    # A terminal bare field or prefix may be followed by empty lines.
+    terminal_field = rb"(?:d|da|dat|data|e|ev|eve|even|event|i|id|r|re|ret|retr|retry)[\r\n]*\Z"
+    framing = re.search(rb"[\r\n](?:" + field + rb"|" + terminal_field + rb")", start)
     if framing is None:
         return False
     json_start = rb'(?:"|\{\s*["}]|\[\s*(?:[\[\]{"0-9-]|true\b|false\b|null\b))'
     first_line, *following = re.split(rb"[\r\n]+", start[: framing.start()], maxsplit=1)
-    # Standalone scalar lines can precede a structured JSON document.
-    scalar_line = rb"(?:true|false|null|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)[ \t]*[\r\n]\s*"
+    # Scalars can share a line before a structured JSON document.
+    scalar = rb"(?:true|false|null|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)"
     json_follows = bool(
-        following and re.match(rb"(?:" + scalar_line + rb")*" + json_start, following[0].lstrip())
+        following
+        and re.match(rb"(?:" + scalar + rb"[ \t\r\n]+)*" + json_start, following[0].lstrip())
     )
-    name, colon, _ = first_line.partition(b":")
+    name, colon, value = first_line.partition(b":")
     if re.match(json_start, start) is None:
         if colon or not json_follows:
             return True
-        # A standalone number, boolean or null can precede another JSON document.
+        if re.fullmatch(scalar + rb"(?:[ \t]+" + scalar + rb")+[ \t]*", name):
+            name = b"[" + b",".join(name.split()) + b"]"
         try:
             load_response_json(name)
         except (ValueError, RecursionError):
             return True
         return False
-    # A JSON value can appear in a bare or decorated field name.
+    # Decode the JSON prefix before interpreting colons inside it as field separators.
+    decoder = json.JSONDecoder()
     try:
-        text = name.decode("utf-8")
-        _, end = json.JSONDecoder().raw_decode(text)
-        load_response_json(text[:end])
+        text = name.decode("utf-8") + (colon + value).decode("utf-8", "surrogateescape")
+        _, end = decoder.raw_decode(text)
+        load_response_json(text[:end].encode("utf-8"))
+        suffix = text[end:].lstrip(" \t")
+        adjacent_json = False
+        while re.match(json_start, suffix.encode("utf-8", "surrogateescape")):
+            adjacent_json = True
+            _, end = decoder.raw_decode(suffix)
+            suffix = suffix[end:].lstrip(" \t")
     except (ValueError, RecursionError):
         return False
-    suffix = text[end:].lstrip(" \t")
-    if colon and not suffix:
+    if suffix.startswith(":"):
         return True
-    if json_follows or re.match(json_start, suffix.encode("utf-8")):
+    if adjacent_json or (":" not in suffix and (colon or json_follows)):
         return False
-    # A data field identifies the framing even before its event is dispatched.
-    return re.search(rb"[\r\n]data(?:[:\r\n]|$)", start) is not None
+    # A decorated name remains an extension even when the next line looks like JSON.
+    data_field = rb"data(?:[:\r\n]|$)"
+    if suffix:
+        data_field = rb"(?:" + data_field + rb"|" + terminal_field + rb")"
+    return re.search(rb"[\r\n]" + data_field, start) is not None
 
 
 def _record_response(
