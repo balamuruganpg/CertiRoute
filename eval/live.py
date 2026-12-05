@@ -254,10 +254,13 @@ def _has_json_scalar_sequence(line: bytes | bytearray, *, json_follows: bool) ->
     return False
 
 
-def _closed_bracket_label_end(text: str) -> int | None:
+def _closed_bracket_label_end(text: str, *, allow_unterminated_string: bool = False) -> int | None:
     """Find the closing bracket outside quoted strings in a non-JSON field name."""
+    quoted = r'"(?:[^"\\]|\\.)*"'
+    if allow_unterminated_string:
+        quoted += "?"
     depth = 0
-    for token in re.finditer(r'\[|\]|"(?:[^"\\]|\\.)*"', text):
+    for token in re.finditer(r"\[|\]|" + quoted, text):
         if token[0] == "[":
             depth += 1
         elif token[0] == "]":
@@ -265,6 +268,12 @@ def _closed_bracket_label_end(text: str) -> int | None:
             if depth == 0:
                 return token.end()
     return None
+
+
+def _open_bracket_label_end(text: str) -> int | None:
+    """Find a digit-led label with a separator or hyphenated name and no closing bracket."""
+    label = re.match(r"\[[ \t]*-?[0-9]+(?:[ \t]*(?=:)|-[\w.-]+[ \t]*(?=:|\Z))", text)
+    return label.end() if label else None
 
 
 def _has_usage_document(document: object) -> bool:
@@ -286,27 +295,33 @@ def _has_leading_json_usage(prefix: bytes | bytearray) -> bool:
         except json.JSONDecodeError as error:
             fragment = text[index:]
             unterminated_string = error.msg == "Unterminated string starting at"
+            cut_unicode_escape = (
+                error.msg == r"Invalid \uXXXX escape"
+                and re.fullmatch(r"u[0-9a-fA-F]{0,4}", text[error.pos :]) is not None
+            )
+            if _open_bracket_label_end(fragment) is not None:
+                # Keep an ignored SSE field's value out of JSON recovery.
+                return has_usage and not adjacent
             # Brackets inside an unfinished string cannot close the array.
             array_prefix = text[index : error.pos] if unterminated_string else fragment
             if re.match(r'\{\s*(?:"|$)', fragment) or (
-                fragment.startswith("[") and _closed_bracket_label_end(array_prefix) is None
+                fragment.startswith("[")
+                and _closed_bracket_label_end(
+                    array_prefix, allow_unterminated_string=cut_unicode_escape
+                )
+                is None
             ):
                 # JSON recovery can still read a closed document inside an open container.
                 return (has_usage and not adjacent) or any(
                     _has_usage_document(item) for item in iter_json_documents(fragment)
                 )
-            return (
+            if (
                 has_usage
-                and not adjacent
-                and (
-                    unterminated_string
-                    or (
-                        error.msg == r"Invalid \uXXXX escape"
-                        and re.fullmatch(r"u[0-9a-fA-F]{0,3}", text[error.pos :]) is not None
-                    )
-                    or any(token.startswith(fragment) for token in ("true", "false", "null", "-"))
-                )
-            )
+                and (not adjacent or text[index - 1] in "]}")
+                and any(token.startswith(fragment) for token in ("true", "false", "null", "-"))
+            ):
+                return True
+            return has_usage and not adjacent and (unterminated_string or cut_unicode_escape)
         load_response_json(text[index:end])
         has_usage = has_usage or _has_usage_document(value)
         if end == len(text):
@@ -315,8 +330,8 @@ def _has_leading_json_usage(prefix: bytes | bytearray) -> bool:
         while text[index] in " \t\r\n":
             index += 1
         adjacent = end == index
-        # Braces and brackets delimit adjacent JSON values.
-        if adjacent and text[index] not in "[{" and not isinstance(value, (dict, list)):
+        # Containers and quoted strings delimit adjacent JSON values.
+        if adjacent and text[index] not in '[{"' and not isinstance(value, (dict, list)):
             return (
                 has_usage
                 and type(value) in (int, float)
@@ -342,11 +357,11 @@ def _json_field_suffix(
         try:
             document, end = decoder.raw_decode(suffix)
         except json.JSONDecodeError:
-            label_end = (
-                _closed_bracket_label_end(suffix)
-                if suffix.startswith("[") and (colon or (rate_limited and first))
-                else None
-            )
+            label_end = None
+            if suffix.startswith("[") and (colon or rate_limited):
+                label_end = _closed_bracket_label_end(suffix)
+                if rate_limited and label_end is None:
+                    label_end = _open_bracket_label_end(suffix)
             if label_end is None:
                 if bracket_label or (rate_limited and colon and not first and text.startswith("[")):
                     break
@@ -400,11 +415,19 @@ def _looks_like_sse(received: bytearray, *, untyped: bool, rate_limited: bool) -
             pass
     scalar = rb"(?:true|false|null|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)"
     spaced_scalar = scalar + rb"[ \t]+"
-    json_after_scalars = rb"(?:" + scalar + rb"[ \t\r\n]+)*" + json_start
+    json_after_scalars = rb"(?:" + scalar + rb"[ \t\r\n]+)*(?P<document>" + json_start + rb")"
     json_follows = bool(following and re.match(json_after_scalars, following[0].lstrip()))
+    sibling = rb"[\r\n](?:(?:event|id|retry)(?:[:\r\n]|$)|" + terminal_sibling + rb")"
+    comment_and_sibling = (
+        rate_limited
+        and re.search(rb"[\r\n]:", start) is not None
+        and re.search(sibling, start) is not None
+    )
     if re.match(rb'(?:"|' + spaced_scalar + rb")", first_line):
         try:
-            if _has_json_scalar_sequence(first_line, json_follows=json_follows):
+            if _has_json_scalar_sequence(first_line, json_follows=json_follows) and not (
+                comment_and_sibling and re.match(rb'"(?:[^"\\]|\\.)*:', first_line)
+            ):
                 return False
         except (ValueError, RecursionError):
             pass
@@ -431,12 +454,7 @@ def _looks_like_sse(received: bytearray, *, untyped: bool, rate_limited: bool) -
     data_field = rb"data(?:[:\r\n]|$)"
     data_framing = re.search(rb"[\r\n]" + data_field, start) is not None
     if rate_limited and metadata_colon:
-        sibling = rb"[\r\n](?:(?:event|id|retry)(?:[:\r\n]|$)|" + terminal_sibling + rb")"
-        if (
-            data_framing
-            or re.search(rb"[\r\n]" + terminal_data, start)
-            or (re.search(rb"[\r\n]:", start) and re.search(sibling, start))
-        ):
+        if data_framing or re.search(rb"[\r\n]" + terminal_data, start) or comment_and_sibling:
             return True
     ambiguous_prefix = bool(adjacent) or (not suffix and b":" in first_line)
     if ambiguous_prefix and not rate_limited:
@@ -450,22 +468,35 @@ def _looks_like_sse(received: bytearray, *, untyped: bool, rate_limited: bool) -
                 break
             if not line or (rate_limited and (b":" not in line or re.match(field, line))):
                 continue
+            scalar_prefix = False
             if re.match(json_start, line) is None:
-                if b":" in line and (
-                    not re.match(spaced_scalar, line)
-                    or (rate_limited and not re.match(json_after_scalars, line))
-                ):
+                if rate_limited and (structured := re.match(json_after_scalars, line)):
+                    line = line[structured.start("document") :]
+                    scalar_prefix = True
+                elif b":" in line and (rate_limited or not re.match(spaced_scalar, line)):
                     return True
-                break
+                else:
+                    break
             try:
                 next_suffix, next_adjacent, next_metadata_colon = _json_field_suffix(
                     line, json_start, rate_limited=rate_limited
                 )
-            except (ValueError, RecursionError):
+            except (ValueError, RecursionError) as error:
+                if (
+                    rate_limited
+                    and not scalar_prefix
+                    and isinstance(error, json.JSONDecodeError)
+                    and error.pos == 0
+                    and error.msg == "Unterminated string starting at"
+                ):
+                    # A quoted extension name can still be followed by a valued field.
+                    continue
                 break
-            if ":" in next_suffix or (rate_limited and next_metadata_colon):
+            if next_suffix.startswith(":") or (
+                not scalar_prefix and (":" in next_suffix or (rate_limited and next_metadata_colon))
+            ):
                 return True
-            if next_adjacent or b":" in line:
+            if scalar_prefix or next_adjacent or b":" in line:
                 break
         if json_follows:
             return False

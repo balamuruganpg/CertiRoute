@@ -894,6 +894,41 @@ def test_untyped_json_recovery_keeps_usage_after_two_scalars(tmp_path, reset, se
                 (b"[1-west]\n[3]: mock\ndata: " + SSE_USAGE + b"\n", "11-bare-digit-led-label"),
             ]
         ],
+        pytest.param(
+            [b"[1][2-west: " + SSE_USAGE + b"\n" + SSE_TEXT_REFUSAL],
+            False,
+            True,
+            id="round20-01-open-second-bracket-extension",
+        ),
+        *[
+            pytest.param([prefix, b'data: {"note":"west'], True, False, id=f"round20-{case}")
+            for prefix, case in [
+                (b'null "label" ' + SSE_USAGE + b' "\\u0041\n', "02-four-unicode-digits"),
+                (b'{}true"west" ' + SSE_USAGE + b"\n", "04-adjacent-quoted-value"),
+                (SSE_USAGE + b"tru\n", "08-adjacent-partial-literal"),
+                (b"[" + SSE_USAGE + b', "west]\\u00\n', "09-bracket-in-unicode-cut-string"),
+            ]
+        ],
+        *[
+            pytest.param([body], False, False, id=f"round20-{case}")
+            for body, case in [
+                (
+                    b'{"region":2}\n"trace: warm\nx-trace: mock\n: ' + SSE_USAGE + b"\n",
+                    "03-intervening-quoted-extension",
+                ),
+                (b'"edge:west" []\n: ' + SSE_USAGE + b"\n\nret", "05-scalar-before-comment"),
+                (
+                    b'[1]"west"[2-edge]\n[3]: mock\ndata: ' + SSE_USAGE + b"\n",
+                    "06-final-bare-bracket-label",
+                ),
+                (b'[1]\n"west"[2:eu mock\n: ' + SSE_USAGE + b"\n", "07-open-later-label"),
+                (
+                    b"[1]\nretry: 7\n2 [3]: " + SSE_USAGE + b"\n: keepalive\n",
+                    "10-scalar-array-extension",
+                ),
+                (b"[1-west\n[3]: mock\ndata: " + SSE_USAGE + b"\n", "11-open-bare-label"),
+            ]
+        ],
     ],
 )
 def test_untyped_429_settlement(tmp_path, reset, chunks, has_usage, complete_refusal):
