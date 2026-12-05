@@ -273,8 +273,8 @@ def _closed_bracket_label_end(text: str, *, allow_unterminated_string: bool = Fa
 def _open_bracket_label_end(text: str) -> int | None:
     """Find an open digit-led field label before a colon or the end of the line."""
     label = re.match(
-        r"\[[ \t]*-?[0-9]+(?:[ \t]*(?=:)|"
-        r"(?:[-_][\w.-]+|\.[^\W\d][\w.-]*)(?:[ \t]+[\w.-]+)*[ \t]*(?=:|\Z))",
+        r"\[[ \t]*-?[0-9]+(?:[-_][\w.-]+|\.[0-9]*[^\W\d][\w.-]*|[^\W\d_][\w.-]*)?"
+        r"(?:[ \t]+[\w.-]+)*[ \t]*(?=:|\Z)",
         text,
     )
     return label.end() if label else None
@@ -308,9 +308,11 @@ def _has_leading_json_usage(prefix: bytes | bytearray) -> bool:
                 unterminated_string
                 and re.fullmatch(r'"(?:[^"\\]|\\.)*\\u[0-9a-fA-F]{4}', fragment) is not None
             )
-            if _open_bracket_label_end(fragment) is not None:
+            label_end = _open_bracket_label_end(fragment)
+            if label_end is not None and label_end < len(fragment):
                 # Keep an ignored SSE field's value out of JSON recovery.
                 return has_usage and not adjacent
+            container_boundary = not adjacent or text[index - 1] in "]}"
             # Brackets inside an unfinished string cannot close the array.
             array_prefix = text[index : error.pos] if unterminated_string else fragment
             if re.match(r'\{\s*(?:"|$)', fragment) or (
@@ -321,19 +323,20 @@ def _has_leading_json_usage(prefix: bytes | bytearray) -> bool:
                 is None
             ):
                 # JSON recovery can still read a closed document inside an open container.
-                return (has_usage and not adjacent) or any(
+                return (has_usage and container_boundary) or any(
                     _has_usage_document(item) for item in iter_json_documents(fragment)
                 )
             if (
                 has_usage
-                and (not adjacent or text[index - 1] in "]}")
-                and (
-                    (cut_unicode_escape and fragment.startswith('"'))
-                    or any(token.startswith(fragment) for token in ("true", "false", "null", "-"))
-                )
+                and (container_boundary or text[index - 1] == '"')
+                and any(token.startswith(fragment) for token in ("true", "false", "null", "-"))
             ):
                 return True
-            return has_usage and not adjacent and (unterminated_string or cut_unicode_escape)
+            return (
+                has_usage
+                and (not adjacent or (container_boundary and fragment.startswith('"')))
+                and (unterminated_string or cut_unicode_escape)
+            )
         load_response_json(text[index:end])
         has_usage = has_usage or _has_usage_document(value)
         if end == len(text):
@@ -439,11 +442,17 @@ def _looks_like_sse(received: bytearray, *, untyped: bool, rate_limited: bool) -
         and re.search(rb"[\r\n]:", start) is not None
         and re.search(sibling, start) is not None
     )
+    quoted_content = rb'(?:[^"\\]|\\.)*'
+    quoted_value = rb'"' + quoted_content + rb'"'
+    quoted_field = rb'"' + quoted_content + b":"
     if re.match(rb'(?:"|' + spaced_scalar + rb")", first_line):
         try:
             if _has_json_scalar_sequence(first_line, json_follows=json_follows) and not (
                 comment_and_sibling
-                and re.match(rb"(?:" + spaced_scalar + rb')*"(?:[^"\\]|\\.)*:', first_line)
+                and re.match(
+                    rb"(?:" + spaced_scalar + rb"|" + quoted_value + rb"[ \t]+)*" + quoted_field,
+                    first_line,
+                )
             ):
                 return False
         except (ValueError, RecursionError):
@@ -501,16 +510,24 @@ def _looks_like_sse(received: bytearray, *, untyped: bool, rate_limited: bool) -
                     rate_limited=rate_limited,
                     include_json_colons=not scalar_prefix,
                 )
-            except (ValueError, RecursionError):
-                if rate_limited and re.fullmatch(rb'"(?:[^"\\]|\\.)*\\?', line):
+            except (ValueError, RecursionError) as error:
+                fragment = (
+                    error.doc.encode("utf-8", "surrogateescape")
+                    if isinstance(error, json.JSONDecodeError)
+                    else line
+                )
+                if (
+                    rate_limited
+                    and b":" in fragment
+                    and re.fullmatch(rb'"' + quoted_content + rb'(?:"[ \t]*|\\?)', fragment)
+                ):
                     # A quoted extension name can still be followed by a valued field.
                     continue
                 break
-            if next_suffix.startswith(":") or (
-                (not scalar_prefix or line.startswith(b"["))
-                and (":" in next_suffix or (rate_limited and next_metadata_colon))
-            ):
+            if ":" in next_suffix or (rate_limited and next_metadata_colon):
                 return True
+            if scalar_prefix and re.fullmatch(quoted_value + rb"[ \t]*", line):
+                continue
             if scalar_prefix or next_adjacent or b":" in line:
                 break
         if json_follows:

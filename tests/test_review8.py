@@ -974,6 +974,103 @@ def test_untyped_json_recovery_keeps_usage_after_two_scalars(tmp_path, reset, se
                 (b"[1.west\n[3]: mock\ndata: " + SSE_USAGE + b"\n", "08-dotted-bare-label"),
             ]
         ],
+        *[
+            pytest.param(
+                [label + value + b"\n" + SSE_TEXT_REFUSAL],
+                False,
+                True,
+                id=f"round22-01-open-second-label-{case}",
+            )
+            for label, value, case in [
+                (b"[1][2west: ", SSE_USAGE, "adjacent-word"),
+                (b"[1][2 west: ", SSE_USAGE, "spaced-word"),
+                (b"[1][2.5west: ", b"[" + SSE_USAGE + b"]", "digit-led-dot-segment"),
+            ]
+        ],
+        *[
+            pytest.param(
+                [b'null "label" ' + value + tail + b'\ndata: {"note":"west'],
+                True,
+                False,
+                id=f"round22-{case}",
+            )
+            for value, tail, case in [
+                (SSE_USAGE, rb'"\u0041x', "02-unicode-then-character"),
+                (SSE_USAGE, rb'"\u0041' + b"\\", "02-unicode-then-backslash"),
+                (b"[" + SSE_USAGE + b"]", rb'"\u0041\n', "02-unicode-then-escape"),
+                (SSE_USAGE, rb'["west]\u0041', "03-adjacent-open-array"),
+                (b"[" + SSE_USAGE + b"]", rb'{"west":"\u0041', "03-adjacent-open-object"),
+                (SSE_USAGE, b"[1", "03-adjacent-open-numeric-array"),
+                (SSE_USAGE, b'"west"fa', "07-adjacent-cut-false"),
+                (b"[" + SSE_USAGE + b"]", b'"west"nul', "07-adjacent-cut-null"),
+                (b"[" + SSE_USAGE + b"]", b'"west"-', "07-adjacent-minus"),
+            ]
+        ],
+        *[
+            pytest.param(
+                [b'{"region":2}\n' + extension + b"\nx-trace: mock\n: " + SSE_USAGE + b"\n"],
+                False,
+                False,
+                id=f"round22-{case}",
+            )
+            for extension, case in [
+                (b'"west" "trace: warm', "04-quote-before-open-extension"),
+                (b'2 "west" "trace: warm', "04-scalar-and-quote-before-open-extension"),
+                (b'{"west":1} "trace: warm', "04-object-before-open-extension"),
+                (rb'"trace: C:\logs"', "05-closed-quoted-path"),
+                (b'2 "trace: warm"', "05-scalar-before-closed-extension"),
+            ]
+        ],
+        *[
+            pytest.param([body], False, False, id=f"round22-{case}")
+            for body, case in [
+                (b'true "west" "edge:west" []\n: ' + SSE_USAGE + b"\n\nid", "06-quote-and-id"),
+                (
+                    b'"west" "north" "edge:west" []\n: ' + SSE_USAGE + b"\n\nevent: error\n",
+                    "06-two-quotes-and-event",
+                ),
+            ]
+        ],
+        *[
+            pytest.param(
+                [b"[1]\n" + extension + b": mock\n: " + SSE_USAGE + b"\n"],
+                False,
+                False,
+                id=f"round22-08-open-later-label-{case}",
+            )
+            for extension, case in [
+                (b'"west"[2west', "adjacent-word"),
+                (b'"west""north"[2 west', "spaced-word"),
+                (b'{"region":2}"west"[2.5west', "digit-led-dot-segment"),
+            ]
+        ],
+        *[
+            pytest.param(
+                [b"[1]\nretry: 7\n2 " + extension + SSE_USAGE + b"\n: keepalive\n"],
+                False,
+                False,
+                id=f"round22-09-scalar-led-{case}",
+            )
+            for extension, case in [
+                (b'"west" region: ', "quote-before-word"),
+                (b'"west"[3-west:eu] ', "quote-before-bracket-label"),
+                (b'{"region":1} west: ', "object-before-word"),
+            ]
+        ],
+        *[
+            pytest.param(
+                [label + b"\n[3]: mock\ndata: " + SSE_USAGE + b"\n"],
+                False,
+                False,
+                id=f"round22-10-open-bare-label-{case}",
+            )
+            for label, case in [
+                (b"[1west", "adjacent-word"),
+                (b"[1 west", "spaced-word"),
+                (b"[1.5west", "digit-led-dot-segment"),
+                (b"[1", "digit-only"),
+            ]
+        ],
     ],
 )
 def test_untyped_429_settlement(tmp_path, reset, chunks, has_usage, complete_refusal):
