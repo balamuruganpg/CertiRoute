@@ -302,6 +302,11 @@ def _has_leading_json_usage(prefix: bytes | bytearray) -> bool:
             cut_unicode_escape = (
                 error.msg == r"Invalid \uXXXX escape"
                 and re.fullmatch(r"u[0-9a-fA-F]{0,4}", text[error.pos :]) is not None
+            ) or (
+                # Python 3.13 reports a string cut after a complete \uXXXX
+                # escape as an unterminated string, not an invalid escape.
+                unterminated_string
+                and re.fullmatch(r'"(?:[^"\\]|\\.)*\\u[0-9a-fA-F]{4}', fragment) is not None
             )
             if _open_bracket_label_end(fragment) is not None:
                 # Keep an ignored SSE field's value out of JSON recovery.
