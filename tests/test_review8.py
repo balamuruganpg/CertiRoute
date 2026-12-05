@@ -1071,6 +1071,18 @@ def test_untyped_json_recovery_keeps_usage_after_two_scalars(tmp_path, reset, se
                 (b"[1", "digit-only"),
             ]
         ],
+        pytest.param(
+            [b'[1]\n"west"[2.5-west: mock\n: ' + SSE_USAGE + b"\n" + SSE_TEXT_REFUSAL],
+            False,
+            True,
+            id="round23-finding-1-decimal-hyphen-open-label",
+        ),
+        pytest.param(
+            [b"[1.25\n[3]: mock\ndata: " + SSE_USAGE + b"\ndata: rate limited\n\ndata: [DONE]\n\n"],
+            False,
+            True,
+            id="round23-finding-2-decimal-bare-label",
+        ),
     ],
 )
 def test_untyped_429_settlement(tmp_path, reset, chunks, has_usage, complete_refusal):

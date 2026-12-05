@@ -273,7 +273,8 @@ def _closed_bracket_label_end(text: str, *, allow_unterminated_string: bool = Fa
 def _open_bracket_label_end(text: str) -> int | None:
     """Find an open digit-led field label before a colon or the end of the line."""
     label = re.match(
-        r"\[[ \t]*-?[0-9]+(?:[-_][\w.-]+|\.[0-9]*[^\W\d][\w.-]*|[^\W\d_][\w.-]*)?"
+        r"\[[ \t]*-?[0-9]+(?:[-_][\w.-]+|\.[0-9]+(?:[-_][\w.-]+)?|"
+        r"\.[0-9]*[^\W\d][\w.-]*|[^\W\d_][\w.-]*)?"
         r"(?:[ \t]+[\w.-]+)*[ \t]*(?=:|\Z)",
         text,
     )
