@@ -929,6 +929,51 @@ def test_untyped_json_recovery_keeps_usage_after_two_scalars(tmp_path, reset, se
                 (b"[1-west\n[3]: mock\ndata: " + SSE_USAGE + b"\n", "11-open-bare-label"),
             ]
         ],
+        *[
+            pytest.param(
+                [label + value + b"\n" + SSE_TEXT_REFUSAL],
+                False,
+                True,
+                id=f"round21-01-{name}-{shape}",
+            )
+            for label, name in [(b"[1][2.west: ", "dotted"), (b"[1][2_edge: ", "underscored")]
+            for value, shape in [(SSE_USAGE, "object"), (b"[" + SSE_USAGE + b"]", "array")]
+        ],
+        *[
+            pytest.param([prefix + b'\ndata: {"note":"west'], True, False, id=f"round21-{case}")
+            for prefix, case in [
+                (b'null "label" ' + SSE_USAGE + b'"\\u0041', "02-unicode-cut-after-object"),
+                (b'null "label" [' + SSE_USAGE + b']"\\u0041', "02-unicode-cut-after-array"),
+                (b'[]true"west"false ' + SSE_USAGE, "04-literal-after-quote"),
+                (b'{}true"west"2 ' + SSE_USAGE, "04-number-after-quote"),
+            ]
+        ],
+        *[
+            pytest.param([body], False, False, id=f"round21-{case}")
+            for body, case in [
+                (
+                    b'{"region":2}\n2 "trace: warm\nx-trace: mock\n: ' + SSE_USAGE + b"\n",
+                    "03-scalar-led-open-quote",
+                ),
+                (
+                    b'{"region":2}\n"trace: C:\\logs\nx-trace: mock\n: ' + SSE_USAGE + b"\n",
+                    "03-quoted-path",
+                ),
+                (b'true "edge:west" []\n: ' + SSE_USAGE + b"\n\nid", "05-boolean-and-id"),
+                (b'2 "edge:west" []\n: ' + SSE_USAGE + b"\n\neve", "05-number-and-partial-event"),
+                (b'[1]\n"west"[2.eu: mock\n: ' + SSE_USAGE + b"\n", "06-dotted-later-label"),
+                (
+                    b"[1]\nretry: 7\n2 [3] west: " + SSE_USAGE + b"\n: keepalive\n",
+                    "07-scalar-array-and-word",
+                ),
+                (
+                    b"[1]\nid: 7\n2 [3-west:eu] " + SSE_USAGE + b"\n: keepalive\n",
+                    "07-scalar-and-bracketed-label",
+                ),
+                (b"[1-west edge\n[3]: mock\ndata: " + SSE_USAGE + b"\n", "08-compound-bare-label"),
+                (b"[1.west\n[3]: mock\ndata: " + SSE_USAGE + b"\n", "08-dotted-bare-label"),
+            ]
+        ],
     ],
 )
 def test_untyped_429_settlement(tmp_path, reset, chunks, has_usage, complete_refusal):

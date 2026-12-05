@@ -271,8 +271,12 @@ def _closed_bracket_label_end(text: str, *, allow_unterminated_string: bool = Fa
 
 
 def _open_bracket_label_end(text: str) -> int | None:
-    """Find a digit-led label with a separator or hyphenated name and no closing bracket."""
-    label = re.match(r"\[[ \t]*-?[0-9]+(?:[ \t]*(?=:)|-[\w.-]+[ \t]*(?=:|\Z))", text)
+    """Find an open digit-led field label before a colon or the end of the line."""
+    label = re.match(
+        r"\[[ \t]*-?[0-9]+(?:[ \t]*(?=:)|"
+        r"(?:[-_][\w.-]+|\.[^\W\d][\w.-]*)(?:[ \t]+[\w.-]+)*[ \t]*(?=:|\Z))",
+        text,
+    )
     return label.end() if label else None
 
 
@@ -318,7 +322,10 @@ def _has_leading_json_usage(prefix: bytes | bytearray) -> bool:
             if (
                 has_usage
                 and (not adjacent or text[index - 1] in "]}")
-                and any(token.startswith(fragment) for token in ("true", "false", "null", "-"))
+                and (
+                    (cut_unicode_escape and fragment.startswith('"'))
+                    or any(token.startswith(fragment) for token in ("true", "false", "null", "-"))
+                )
             ):
                 return True
             return has_usage and not adjacent and (unterminated_string or cut_unicode_escape)
@@ -331,7 +338,7 @@ def _has_leading_json_usage(prefix: bytes | bytearray) -> bool:
             index += 1
         adjacent = end == index
         # Containers and quoted strings delimit adjacent JSON values.
-        if adjacent and text[index] not in '[{"' and not isinstance(value, (dict, list)):
+        if adjacent and text[index] not in '[{"' and not isinstance(value, (dict, list, str)):
             return (
                 has_usage
                 and type(value) in (int, float)
@@ -341,7 +348,11 @@ def _has_leading_json_usage(prefix: bytes | bytearray) -> bool:
 
 
 def _json_field_suffix(
-    line: bytes | bytearray, json_start: bytes, *, rate_limited: bool = False
+    line: bytes | bytearray,
+    json_start: bytes,
+    *,
+    rate_limited: bool = False,
+    include_json_colons: bool = True,
 ) -> tuple[str, set[str], bool]:
     """Read past JSON-looking prefixes and track separators in metadata."""
     name, colon, value = line.partition(b":")
@@ -376,7 +387,7 @@ def _json_field_suffix(
             if first:
                 load_response_json(suffix[:end].encode("utf-8"))
             internal_colon = internal_colon or (
-                ":" in suffix[:end]
+                include_json_colons and ":" in suffix[:end]
                 if rate_limited
                 else any(
                     ":" in string[0] for string in re.finditer(r'"(?:[^"\\]|\\.)*"', suffix[:end])
@@ -426,7 +437,8 @@ def _looks_like_sse(received: bytearray, *, untyped: bool, rate_limited: bool) -
     if re.match(rb'(?:"|' + spaced_scalar + rb")", first_line):
         try:
             if _has_json_scalar_sequence(first_line, json_follows=json_follows) and not (
-                comment_and_sibling and re.match(rb'"(?:[^"\\]|\\.)*:', first_line)
+                comment_and_sibling
+                and re.match(rb"(?:" + spaced_scalar + rb')*"(?:[^"\\]|\\.)*:', first_line)
             ):
                 return False
         except (ValueError, RecursionError):
@@ -479,21 +491,19 @@ def _looks_like_sse(received: bytearray, *, untyped: bool, rate_limited: bool) -
                     break
             try:
                 next_suffix, next_adjacent, next_metadata_colon = _json_field_suffix(
-                    line, json_start, rate_limited=rate_limited
+                    line,
+                    json_start,
+                    rate_limited=rate_limited,
+                    include_json_colons=not scalar_prefix,
                 )
-            except (ValueError, RecursionError) as error:
-                if (
-                    rate_limited
-                    and not scalar_prefix
-                    and isinstance(error, json.JSONDecodeError)
-                    and error.pos == 0
-                    and error.msg == "Unterminated string starting at"
-                ):
+            except (ValueError, RecursionError):
+                if rate_limited and re.fullmatch(rb'"(?:[^"\\]|\\.)*\\?', line):
                     # A quoted extension name can still be followed by a valued field.
                     continue
                 break
             if next_suffix.startswith(":") or (
-                not scalar_prefix and (":" in next_suffix or (rate_limited and next_metadata_colon))
+                (not scalar_prefix or line.startswith(b"["))
+                and (":" in next_suffix or (rate_limited and next_metadata_colon))
             ):
                 return True
             if scalar_prefix or next_adjacent or b":" in line:
