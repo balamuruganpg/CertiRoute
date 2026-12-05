@@ -1083,6 +1083,26 @@ def test_untyped_json_recovery_keeps_usage_after_two_scalars(tmp_path, reset, se
             True,
             id="round23-finding-2-decimal-bare-label",
         ),
+        *[
+            pytest.param(
+                [
+                    scalar
+                    + b"\n[1.25\n[3]: mock\ndata: "
+                    + SSE_USAGE
+                    + b"\ndata: rate limited\n\ndata: [DONE]\n\n"
+                ],
+                False,
+                True,
+                id=f"round24-finding-1-scalar-{name}",
+            )
+            for scalar, name in [
+                (b"true", "true"),
+                (b"false", "false"),
+                (b"null", "null"),
+                (b"1", "integer"),
+                (b"0.5", "decimal"),
+            ]
+        ],
     ],
 )
 def test_untyped_429_settlement(tmp_path, reset, chunks, has_usage, complete_refusal):

@@ -465,6 +465,10 @@ def _looks_like_sse(received: bytearray, *, untyped: bool, rate_limited: bool) -
             load_response_json(first_line)
         except (ValueError, RecursionError):
             return True
+        if rate_limited and following:
+            remainder = start[len(first_line) :].lstrip(b"\r\n")
+            if _looks_like_sse(remainder, untyped=True, rate_limited=True):
+                return True
         return False
     try:
         suffix, adjacent, metadata_colon = _json_field_suffix(
