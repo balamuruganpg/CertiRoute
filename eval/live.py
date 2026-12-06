@@ -467,7 +467,7 @@ def _looks_like_sse(received: bytearray, *, untyped: bool, rate_limited: bool) -
             return True
         if rate_limited and following:
             if re.match(
-                rb"\[[0-9]+\.[0-9]+(?:(?:\.[\w-]+)+\.?|\.)[ \t]*(?:\r?\n|\Z)",
+                rb"\[[0-9]+\.[0-9]+(?:(?:\.[\w-]+)+\.?|\.+)[ \t]*(?:\r?\n|\Z)",
                 following[0],
             ):
                 # A dotted suffix or empty trailing segment marks an SSE field label.
