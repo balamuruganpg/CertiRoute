@@ -1125,6 +1125,26 @@ def test_untyped_json_recovery_keeps_usage_after_two_scalars(tmp_path, reset, se
                 (b"false", "false", b"[1.25.trace", "neighbor-trace"),
             ]
         ],
+        pytest.param(
+            [
+                b"true\n[1.25.\n[3]: mock\ndata: "
+                + SSE_USAGE
+                + b"\ndata: rate limited\n\ndata: [DONE]\n\n"
+            ],
+            False,
+            True,
+            id="round26-finding-1-true-decimal-trailing-dot",
+        ),
+        pytest.param(
+            [
+                b"false\n[2.75.\n[3]: mock\ndata: "
+                + SSE_USAGE
+                + b"\ndata: rate limited\n\ndata: [DONE]\n\n"
+            ],
+            False,
+            True,
+            id="round26-neighbor-false-decimal-trailing-dot",
+        ),
     ],
 )
 def test_untyped_429_settlement(tmp_path, reset, chunks, has_usage, complete_refusal):

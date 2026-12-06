@@ -467,10 +467,10 @@ def _looks_like_sse(received: bytearray, *, untyped: bool, rate_limited: bool) -
             return True
         if rate_limited and following:
             if re.match(
-                rb"\[[0-9]+\.[0-9]+(?:\.[\w-]+)+[ \t]*(?:\r?\n|\Z)",
+                rb"\[[0-9]+\.[0-9]+(?:(?:\.[\w-]+)+\.?|\.)[ \t]*(?:\r?\n|\Z)",
                 following[0],
             ):
-                # A dotted suffix makes this an open SSE field label, not an array.
+                # A dotted suffix or empty trailing segment marks an SSE field label.
                 return True
             remainder = start[len(first_line) :].lstrip(b"\r\n")
             if _looks_like_sse(remainder, untyped=True, rate_limited=True):
