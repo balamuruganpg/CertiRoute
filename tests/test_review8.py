@@ -1301,6 +1301,86 @@ def test_round29_dotted_sse_label_preserves_raw_usage(tmp_path, raw, reset):
     _assert_untyped_429_settlement(path, chunks, reset, status, usage, 0.000021)
 
 
+_ESCAPED_QUOTE_SCALAR = rb'"\""'
+
+
+@pytest.mark.parametrize("reset", [False, True], ids=["eof", "reset"])
+@pytest.mark.parametrize("leading", [b"", _ESCAPED_QUOTE_SCALAR + b"\n", b"0\n"])
+@pytest.mark.parametrize(
+    "raw",
+    [
+        pytest.param(b"[1.25," + SSE_LATER_USAGE + b"]\n", id="complete"),
+        pytest.param(b"[1.25,\n" + SSE_LATER_USAGE + b"\n]\n", id="multiline"),
+        pytest.param(b"[1.25,\n" + SSE_LATER_USAGE + b"\n", id="truncated"),
+    ],
+)
+@pytest.mark.parametrize(
+    "extension",
+    [
+        pytest.param(b"", id="no-extension"),
+        pytest.param(b"x: " + SSE_USAGE + b"\n", id="object-value"),
+        pytest.param(b"[1.25..trace: [" + SSE_USAGE + b"]\n", id="array-value"),
+        pytest.param(b'x: {"a":[{"b":' + SSE_USAGE + b"}]}\n", id="nested-value"),
+    ],
+)
+def test_round30_numeric_array_preserves_usage_before_extension(
+    tmp_path, reset, leading, raw, extension
+):
+    chunks = [leading + raw, extension, SSE_TEXT_REFUSAL]
+    status = "transport_error" if reset else 429
+    usage = json.loads(SSE_LATER_USAGE)["usage"]
+    _assert_untyped_429_settlement(
+        tmp_path / "budget.jsonl", chunks, reset, status, usage, 0.000003
+    )
+
+
+@pytest.mark.parametrize("reset", [False, True], ids=["eof", "reset"])
+@pytest.mark.parametrize("billable", [False, True], ids=["refusal", "billable"])
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        pytest.param(b"[1 .25..trace\n[12?: note\n", id="space-before-dot"),
+        pytest.param(
+            _ESCAPED_QUOTE_SCALAR + b"\n[1\t.25..trace\n[12?: note\n", id="tab-before-dot"
+        ),
+        *[
+            pytest.param(
+                leading + b"[1.25..trace\n[12?: " + value + b"\n", id=f"{position}-{shape}"
+            )
+            for leading, position in [(b"", "first"), (_ESCAPED_QUOTE_SCALAR + b"\n", "scalar")]
+            for value, shape in [
+                (b"[" + SSE_USAGE + b"]", "extension-array"),
+                (SSE_USAGE, "extension-object"),
+                (b'{"a":[{"b":' + SSE_USAGE, "extension-truncated"),
+            ]
+        ],
+        pytest.param(b"[12:\n", id="integer-first"),
+        pytest.param(_ESCAPED_QUOTE_SCALAR + b" 0\n[12:\n", id="integer-after-two-scalars"),
+        pytest.param(
+            b"0 " + _ESCAPED_QUOTE_SCALAR + b"\n[12:\n", id="integer-after-reversed-scalars"
+        ),
+        pytest.param(
+            _ESCAPED_QUOTE_SCALAR + b" 0\n[1 .25..trace:\n", id="spaced-dot-after-two-scalars"
+        ),
+        pytest.param(b"[- 12:\n", id="space-after-minus"),
+        pytest.param(_ESCAPED_QUOTE_SCALAR + b"\n[-\t12: \t\r", id="tab-after-minus-with-bare-cr"),
+    ],
+)
+def test_round30_open_bracket_label_preserves_sse_framing(tmp_path, reset, billable, prefix):
+    if billable:
+        frame = b"data: {\ndata: " + SSE_LATER_USAGE[1:-1] + b"\ndata: }\n\n"
+        usage = json.loads(SSE_LATER_USAGE)["usage"]
+        cost = 0.000003
+    else:
+        frame = b"data: " + SSE_USAGE + b"\n"
+        usage = None
+        cost = 0
+    body = prefix + frame + SSE_TEXT_REFUSAL
+    chunks = [body[index : index + 7] for index in range(0, len(body), 7)]
+    status = "transport_error" if reset and billable else 429
+    _assert_untyped_429_settlement(tmp_path / "budget.jsonl", chunks, reset, status, usage, cost)
+
+
 @pytest.mark.parametrize(
     "body,reset,known,cost",
     [

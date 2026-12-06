@@ -271,10 +271,12 @@ def _closed_bracket_label_end(text: str, *, allow_unterminated_string: bool = Fa
 
 
 _OPEN_BRACKET_LABEL = re.compile(
-    r"\[[ \t]*(?:(?P<dotted>(?:[+-][ \t]*)?[0-9]*\.[\w.-]*)|"
-    r"-?[0-9]+(?:[-_][\w.-]+|[^\W\d_][\w.-]*)?)"
+    r"\[[ \t]*(?:(?P<dotted>(?:[+-][ \t]*)?[0-9]*[ \t]*\.[\w.-]*)|"
+    r"(?:-[ \t]*)?[0-9]+(?:[-_][\w.-]+|[^\W\d_][\w.-]*)?)"
     r"(?:[ \t]+[\w.-]+)*[ \t]*(?=:|[\r\n]|\Z)"
 )
+# A colon before any JSON member syntax can mark an extension field.
+_SSE_EXTENSION_FIELD = re.compile(r'(?:\[[^\[\]{},"\r\n:]+\]?|[^\[\]{},"\r\n:]+):')
 
 
 def _has_usage_document(document: object) -> bool:
@@ -282,8 +284,8 @@ def _has_usage_document(document: object) -> bool:
     return any(isinstance(payload, dict) and "usage" in payload for payload in payloads)
 
 
-def _classify_429_prefix(prefix: bytes | bytearray) -> bool | None:
-    """Return True for SSE, False for raw JSON usage, or None for an ambiguous prefix."""
+def _classify_429_prefix(prefix: bytes | bytearray) -> bool | str | None:
+    """Classify a prefix as SSE, raw JSON, bounded raw JSON, or still ambiguous."""
     text, _ = utf_8_decode(prefix, "strict", False)
     text = text.rstrip(" \t\r\n")
     decoder = json.JSONDecoder()
@@ -292,6 +294,9 @@ def _classify_429_prefix(prefix: bytes | bytearray) -> bool | None:
     adjacent = False
     sse: bool | None = None
     while index < len(text):
+        if not adjacent and (has_usage or sse) and _SSE_EXTENSION_FIELD.match(text, index):
+            # Once the prefix establishes a format, the extension value cannot add usage.
+            return text[:index] if has_usage else True
         try:
             value, end = decoder.raw_decode(text, index)
         except json.JSONDecodeError as error:
@@ -301,10 +306,7 @@ def _classify_429_prefix(prefix: bytes | bytearray) -> bool | None:
                 remainder = fragment[label.end() :]
                 dotted = label["dotted"] is not None and not adjacent
                 if remainder.startswith(":"):
-                    # Keep an ignored SSE field's value out of JSON recovery.
-                    if has_usage and not adjacent:
-                        return False
-                    return True if dotted else sse
+                    return True if not adjacent else sse
                 if dotted:
                     if has_usage or not remainder:
                         return not has_usage
@@ -315,6 +317,19 @@ def _classify_429_prefix(prefix: bytes | bytearray) -> bool | None:
                         sse = True
                         index = len(text) - len(next_value)
                         continue
+            if (
+                fragment.startswith("[")
+                and text[index : error.pos].rstrip(" \t").endswith(("\r", "\n"))
+                and _SSE_EXTENSION_FIELD.match(text, error.pos)
+            ):
+                # An extension can follow an array missing its closing bracket.
+                # Recover only the array elements before the field.
+                raw = text[: error.pos]
+                if has_usage or any(
+                    _has_usage_document(item) for item in iter_json_documents(raw[index:])
+                ):
+                    return raw
+                return True
             unterminated_string = error.msg == "Unterminated string starting at"
             cut_unicode_escape = (
                 error.msg == r"Invalid \uXXXX escape"
@@ -430,7 +445,10 @@ def _json_field_suffix(
     return suffix, adjacent, internal_colon and not has_usage
 
 
-def _looks_like_sse(received: bytearray, *, untyped: bool, rate_limited: bool) -> bool:
+def _classify_response_body(
+    received: bytearray, *, untyped: bool, rate_limited: bool
+) -> bool | str:
+    """Return True for SSE, False for raw JSON, or the raw prefix to recover."""
     start = received.removeprefix(BOM_UTF8).lstrip()
     field = rb":|(?:data|event|id|retry)(?:[:\r\n]|$)"
     if re.match(field, start):
@@ -449,8 +467,8 @@ def _looks_like_sse(received: bytearray, *, untyped: bool, rate_limited: bool) -
     first_line, *following = re.split(rb"[\r\n]+", prefix, maxsplit=1)
     if rate_limited:
         try:
-            if (sse := _classify_429_prefix(prefix)) is not None:
-                return sse
+            if (classification := _classify_429_prefix(prefix)) is not None:
+                return classification
         except (ValueError, RecursionError):
             pass
     scalar = rb"(?:true|false|null|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)"
@@ -487,8 +505,7 @@ def _looks_like_sse(received: bytearray, *, untyped: bool, rate_limited: bool) -
             return True
         if rate_limited and following:
             remainder = start[len(first_line) :].lstrip(b"\r\n")
-            if _looks_like_sse(remainder, untyped=True, rate_limited=True):
-                return True
+            return _classify_response_body(remainder, untyped=True, rate_limited=True)
         return False
     try:
         suffix, adjacent, metadata_colon = _json_field_suffix(
@@ -574,9 +591,10 @@ def _record_response(
     """Record usage and report whether a refusal body arrived complete."""
     content_type = response.headers.get("content-type", "")
     media_type = content_type.partition(";")[0].strip().lower()
-    if media_type == "text/event-stream" or _looks_like_sse(
+    classification = media_type == "text/event-stream" or _classify_response_body(
         received, untyped=not media_type, rate_limited=response.status_code == 429
-    ):
+    )
+    if classification is True:
         return _record_sse_response(event, received, spec, host)
     # An interrupted read can still have received the entire JSON object.
     try:
@@ -599,7 +617,10 @@ def _record_response(
         return complete
     try:
         # Decode the complete UTF-8 prefix when the read ends mid-character.
-        text, _ = utf_8_decode(received, "strict", False)
+        if isinstance(classification, str):
+            text = classification
+        else:
+            text, _ = utf_8_decode(received, "strict", False)
         documents = iter_json_documents(text)
     except (ValueError, RecursionError):
         return complete
