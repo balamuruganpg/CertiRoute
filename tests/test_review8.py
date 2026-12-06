@@ -1165,6 +1165,36 @@ def test_untyped_json_recovery_keeps_usage_after_two_scalars(tmp_path, reset, se
             True,
             id="round27-neighbor-false-decimal-two-trailing-dots",
         ),
+        *[
+            pytest.param(
+                [prefix + frame + SSE_TEXT_REFUSAL],
+                has_usage,
+                not has_usage,
+                id=f"round28-{label_case}-{frame_case}",
+            )
+            for prefix, label_case in [
+                *[
+                    (scalar + label + b"\n" + field, f"{position}-{label.decode()}-{extension}")
+                    for scalar, position in [(b"", "first"), (b"true\n", "after-scalar")]
+                    for label in (b"[1.25.trace..", b"[1.25..trace", b"[12.", b"[12..")
+                    for field, extension in [(b"", "bare"), (b"[3]: mock\n", "extension")]
+                ],
+                (b"[1.25...\n", "first-triple-dot"),
+                (b"[1.25..\n[3]: mock\n", "first-double-dot-with-extension"),
+                (b"[2.75..\n[3]: mock\n", "first-other-decimal-with-extension"),
+                (b"[1.25....\n[3]: mock\n", "first-four-dots-with-extension"),
+                (b"[1.25........\n[3]: mock\n", "first-eight-dots-with-extension"),
+                (b"true\n [1.25..\n", "space-before-bracket"),
+                (b"true\n\t[1.25..\n", "tab-before-bracket"),
+                (b"true\n[ 1.25..\n", "space-after-bracket"),
+                (b"true\n[-1.25..\n", "negative-decimal"),
+                (b"true\n[1.25..\r[3]: mock\n", "bare-cr-before-extension"),
+            ]
+            for frame, has_usage, frame_case in [
+                (b"data: " + SSE_USAGE + b"\n", False, "merged"),
+                (b"data: {\ndata: " + SSE_USAGE[1:-1] + b"\ndata: }\n\n", True, "multiline"),
+            ]
+        ],
     ],
 )
 def test_untyped_429_settlement(tmp_path, reset, chunks, has_usage, complete_refusal):

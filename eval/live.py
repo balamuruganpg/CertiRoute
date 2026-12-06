@@ -433,6 +433,9 @@ def _looks_like_sse(received: bytearray, *, untyped: bool, rate_limited: bool) -
                 return False
         except (ValueError, RecursionError):
             pass
+        # A bare dotted field label can follow a scalar or start the stream.
+        if re.fullmatch(rb"\[[ \t]*-?[0-9]+\.[\w.-]*[ \t]*", first_line):
+            return True
     scalar = rb"(?:true|false|null|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)"
     spaced_scalar = scalar + rb"[ \t]+"
     json_after_scalars = rb"(?:" + scalar + rb"[ \t\r\n]+)*(?P<document>" + json_start + rb")"
@@ -466,12 +469,6 @@ def _looks_like_sse(received: bytearray, *, untyped: bool, rate_limited: bool) -
         except (ValueError, RecursionError):
             return True
         if rate_limited and following:
-            if re.match(
-                rb"\[[0-9]+\.[0-9]+(?:(?:\.[\w-]+)+\.?|\.+)[ \t]*(?:\r?\n|\Z)",
-                following[0],
-            ):
-                # A dotted suffix or empty trailing segment marks an SSE field label.
-                return True
             remainder = start[len(first_line) :].lstrip(b"\r\n")
             if _looks_like_sse(remainder, untyped=True, rate_limited=True):
                 return True
