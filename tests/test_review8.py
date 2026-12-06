@@ -1103,6 +1103,28 @@ def test_untyped_json_recovery_keeps_usage_after_two_scalars(tmp_path, reset, se
                 (b"0.5", "decimal"),
             ]
         ],
+        *[
+            pytest.param(
+                [
+                    scalar
+                    + b"\n"
+                    + label
+                    + b"\n[3]: mock\ndata: "
+                    + SSE_USAGE
+                    + b"\ndata: rate limited\n\ndata: [DONE]\n\n"
+                ],
+                False,
+                True,
+                id=f"round25-finding-1-{scalar_name}-{label_name}",
+            )
+            for scalar, scalar_name, label, label_name in [
+                (b"true", "true", b"[1.25.trace", "trace"),
+                (b"true", "true", b"[2.75.tail", "tail"),
+                (b"true", "true", b"[12.125.trace.more", "trace-more"),
+                (b"true", "true", b"[1.25.7", "numeric-segment"),
+                (b"false", "false", b"[1.25.trace", "neighbor-trace"),
+            ]
+        ],
     ],
 )
 def test_untyped_429_settlement(tmp_path, reset, chunks, has_usage, complete_refusal):
