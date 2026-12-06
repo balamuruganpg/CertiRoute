@@ -270,15 +270,11 @@ def _closed_bracket_label_end(text: str, *, allow_unterminated_string: bool = Fa
     return None
 
 
-def _open_bracket_label_end(text: str) -> int | None:
-    """Find an open digit-led field label before a colon or the end of the line."""
-    label = re.match(
-        r"\[[ \t]*-?[0-9]+(?:[-_][\w.-]+|\.[0-9]+(?:[-_][\w.-]+)?|"
-        r"\.[0-9]*[^\W\d][\w.-]*|[^\W\d_][\w.-]*)?"
-        r"(?:[ \t]+[\w.-]+)*[ \t]*(?=:|\Z)",
-        text,
-    )
-    return label.end() if label else None
+_OPEN_BRACKET_LABEL = re.compile(
+    r"\[[ \t]*(?:(?P<dotted>(?:[+-][ \t]*)?[0-9]*\.[\w.-]*)|"
+    r"-?[0-9]+(?:[-_][\w.-]+|[^\W\d_][\w.-]*)?)"
+    r"(?:[ \t]+[\w.-]+)*[ \t]*(?=:|[\r\n]|\Z)"
+)
 
 
 def _has_usage_document(document: object) -> bool:
@@ -286,19 +282,39 @@ def _has_usage_document(document: object) -> bool:
     return any(isinstance(payload, dict) and "usage" in payload for payload in payloads)
 
 
-def _has_leading_json_usage(prefix: bytes | bytearray) -> bool:
-    """Look for complete usage in the JSON values before SSE-looking framing."""
+def _classify_429_prefix(prefix: bytes | bytearray) -> bool | None:
+    """Return True for SSE, False for raw JSON usage, or None for an ambiguous prefix."""
     text, _ = utf_8_decode(prefix, "strict", False)
     text = text.rstrip(" \t\r\n")
     decoder = json.JSONDecoder()
     index = 0
     has_usage = False
     adjacent = False
+    sse: bool | None = None
     while index < len(text):
         try:
             value, end = decoder.raw_decode(text, index)
         except json.JSONDecodeError as error:
             fragment = text[index:]
+            label = _OPEN_BRACKET_LABEL.match(fragment)
+            if label is not None:
+                remainder = fragment[label.end() :]
+                dotted = label["dotted"] is not None and not adjacent
+                if remainder.startswith(":"):
+                    # Keep an ignored SSE field's value out of JSON recovery.
+                    if has_usage and not adjacent:
+                        return False
+                    return True if dotted else sse
+                if dotted:
+                    if has_usage or not remainder:
+                        return not has_usage
+                    next_value = remainder.lstrip(" \t\r\n")
+                    if not next_value.startswith((",", "]")):
+                        # Skip the bare label and check for standalone JSON.
+                        # An array continuation still needs the raw recovery below.
+                        sse = True
+                        index = len(text) - len(next_value)
+                        continue
             unterminated_string = error.msg == "Unterminated string starting at"
             cut_unicode_escape = (
                 error.msg == r"Invalid \uXXXX escape"
@@ -309,10 +325,6 @@ def _has_leading_json_usage(prefix: bytes | bytearray) -> bool:
                 unterminated_string
                 and re.fullmatch(r'"(?:[^"\\]|\\.)*\\u[0-9a-fA-F]{4}', fragment) is not None
             )
-            label_end = _open_bracket_label_end(fragment)
-            if label_end is not None and label_end < len(fragment):
-                # Keep an ignored SSE field's value out of JSON recovery.
-                return has_usage and not adjacent
             container_boundary = not adjacent or text[index - 1] in "]}"
             # Brackets inside an unfinished string cannot close the array.
             array_prefix = text[index : error.pos] if unterminated_string else fragment
@@ -324,36 +336,42 @@ def _has_leading_json_usage(prefix: bytes | bytearray) -> bool:
                 is None
             ):
                 # JSON recovery can still read a closed document inside an open container.
-                return (has_usage and container_boundary) or any(
+                if (has_usage and container_boundary) or any(
                     _has_usage_document(item) for item in iter_json_documents(fragment)
-                )
+                ):
+                    return False
+                return sse
             if (
                 has_usage
                 and (container_boundary or text[index - 1] == '"')
                 and any(token.startswith(fragment) for token in ("true", "false", "null", "-"))
             ):
-                return True
-            return (
+                return False
+            if (
                 has_usage
                 and (not adjacent or (container_boundary and fragment.startswith('"')))
                 and (unterminated_string or cut_unicode_escape)
-            )
+            ):
+                return False
+            return sse
         load_response_json(text[index:end])
         has_usage = has_usage or _has_usage_document(value)
         if end == len(text):
-            return has_usage
+            return False if has_usage else sse
         index = end
         while text[index] in " \t\r\n":
             index += 1
         adjacent = end == index
         # Containers and quoted strings delimit adjacent JSON values.
         if adjacent and text[index] not in '[{"' and not isinstance(value, (dict, list, str)):
-            return (
+            if (
                 has_usage
                 and type(value) in (int, float)
                 and re.fullmatch(r"\.|[eE][+-]?", text[end:]) is not None
-            )
-    return False
+            ):
+                return False
+            return sse
+    return sse
 
 
 def _json_field_suffix(
@@ -381,7 +399,9 @@ def _json_field_suffix(
             if suffix.startswith("[") and (colon or rate_limited):
                 label_end = _closed_bracket_label_end(suffix)
                 if rate_limited and label_end is None:
-                    label_end = _open_bracket_label_end(suffix)
+                    label = _OPEN_BRACKET_LABEL.match(suffix)
+                    if label is not None:
+                        label_end = label.end()
             if label_end is None:
                 if bracket_label or (rate_limited and colon and not first and text.startswith("[")):
                     break
@@ -429,13 +449,10 @@ def _looks_like_sse(received: bytearray, *, untyped: bool, rate_limited: bool) -
     first_line, *following = re.split(rb"[\r\n]+", prefix, maxsplit=1)
     if rate_limited:
         try:
-            if _has_leading_json_usage(prefix):
-                return False
+            if (sse := _classify_429_prefix(prefix)) is not None:
+                return sse
         except (ValueError, RecursionError):
             pass
-        # A bare dotted field label can follow a scalar or start the stream.
-        if re.fullmatch(rb"\[[ \t]*-?[0-9]+\.[\w.-]*[ \t]*", first_line):
-            return True
     scalar = rb"(?:true|false|null|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)"
     spaced_scalar = scalar + rb"[ \t]+"
     json_after_scalars = rb"(?:" + scalar + rb"[ \t\r\n]+)*(?P<document>" + json_start + rb")"

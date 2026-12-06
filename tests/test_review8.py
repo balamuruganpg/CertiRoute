@@ -1198,13 +1198,15 @@ def test_untyped_json_recovery_keeps_usage_after_two_scalars(tmp_path, reset, se
     ],
 )
 def test_untyped_429_settlement(tmp_path, reset, chunks, has_usage, complete_refusal):
-    path = tmp_path / "budget.jsonl"
-    attempt = _run_meter(path, _sse_429(chunks, reset, typed=False), reset=reset)
     status = "transport_error" if reset and not complete_refusal else 429
-    known = has_usage or status == 429
-    cost = 0.000021 if has_usage else (0 if known else CHEAP_HOLD)
+    cost = 0.000021 if has_usage else (0 if status == 429 else CHEAP_HOLD)
     usage = json.loads(SSE_USAGE)["usage"] if has_usage else None
+    _assert_untyped_429_settlement(tmp_path / "budget.jsonl", chunks, reset, status, usage, cost)
 
+
+def _assert_untyped_429_settlement(path, chunks, reset, status, usage, cost):
+    attempt = _run_meter(path, _sse_429(chunks, reset, typed=False), reset=reset)
+    known = usage is not None or status == 429
     assert attempt["status"] == status
     if reset:
         assert attempt["http_status"] == 429
@@ -1220,6 +1222,83 @@ def test_untyped_429_settlement(tmp_path, reset, chunks, has_usage, complete_ref
     assert settle["usage"] == usage
     assert settle["cost_known"] is known
     assert settle["usd"] == cost
+
+
+@pytest.mark.parametrize("reset", [False, True], ids=["eof", "reset"])
+@pytest.mark.parametrize("multiline", [False, True], ids=["merged", "multiline"])
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        pytest.param(b"[1.25...:\n", id="colon-empty"),
+        pytest.param(b"[-12..: mock\n", id="colon-negative"),
+        pytest.param(b"[1..25: mock\n", id="colon-empty-segment"),
+        pytest.param(b"true\n[-1.25.trace..: mock\n", id="colon-after-scalar"),
+        pytest.param(b"[1.25...: [" + SSE_LATER_USAGE + b"]\n", id="colon-with-usage-value"),
+        pytest.param(b'"mock"\n[-12..\n', id="quoted-scalar"),
+        pytest.param(b'"mock"\r[-12..\n', id="quoted-scalar-cr"),
+        pytest.param(b'"trace: mock"\r\n \t[\t-12.. \t\r', id="quoted-scalar-mixed-endings"),
+        pytest.param(b'"mock"\n[1..25\nx-trace: mock\n', id="quoted-scalar-extension"),
+        pytest.param(b"[- 1.25..\n", id="spaced-sign"),
+        pytest.param(b"[1.25... trace\n", id="spaced-suffix"),
+        pytest.param(b"true\n[-\t1.25..\nx-trace: mock\n", id="spaced-sign-after-scalar"),
+        pytest.param(b"true\n[1.25...\ttrace\nx-trace: mock\n", id="spaced-suffix-after-scalar"),
+    ],
+)
+def test_round29_dotted_sse_label_framing(tmp_path, prefix, multiline, reset):
+    if multiline:
+        frame = b"data: {\ndata: " + SSE_USAGE[1:-1] + b"\ndata: }\n\n"
+        usage = json.loads(SSE_USAGE)["usage"]
+        cost = 0.000021
+    else:
+        frame = b"data: " + SSE_USAGE + b"\n"
+        usage = None
+        cost = 0
+    status = "transport_error" if reset and multiline else 429
+    chunks = [prefix, frame, SSE_TEXT_REFUSAL]
+    _assert_untyped_429_settlement(tmp_path / "budget.jsonl", chunks, reset, status, usage, cost)
+
+
+@pytest.mark.parametrize("reset", [False, True], ids=["eof", "reset"])
+@pytest.mark.parametrize("lower_frame", [False, True], ids=["refusal", "billable-event"])
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        pytest.param(b"[-12..\nx: ", id="later-extension"),
+        pytest.param(b"true\n[-12..\nx: ", id="after-scalar"),
+        pytest.param(b"[1..25\nx: ", id="empty-segment"),
+        pytest.param(b"[..\nx: ", id="dots-only"),
+        pytest.param(b"[-1.25.trace..\n[3]: ", id="bracketed-extension"),
+        pytest.param(b'"mock"\r[-12..\n[1..25\nx: ', id="consecutive-labels-after-scalar"),
+    ],
+)
+def test_round29_dotted_sse_label_ignores_extension_usage(tmp_path, prefix, lower_frame, reset):
+    chunks = [prefix + SSE_USAGE + b"\n"]
+    if lower_frame:
+        chunks.append(b"data: {\ndata: " + SSE_LATER_USAGE[1:-1] + b"\ndata: }\n\n")
+    chunks.append(SSE_TEXT_REFUSAL)
+    status = "transport_error" if reset and lower_frame else 429
+    usage = json.loads(SSE_LATER_USAGE)["usage"] if lower_frame else None
+    cost = 0.000003 if lower_frame else 0
+    _assert_untyped_429_settlement(tmp_path / "budget.jsonl", chunks, reset, status, usage, cost)
+
+
+@pytest.mark.parametrize("reset", [False, True], ids=["eof", "reset"])
+@pytest.mark.parametrize(
+    "raw",
+    [
+        pytest.param(b'{"label":"[-12.."\n,' + SSE_USAGE[1:], id="object-with-label-string"),
+        pytest.param(b'"mock"\r[\t-1.25 \r,\n' + SSE_USAGE + b"\n]", id="complete-array"),
+        pytest.param(b'"mock"\r[\t-1.25 \r,\n' + SSE_USAGE, id="truncated-array"),
+        pytest.param(b"true\n[1.25..\n" + SSE_USAGE, id="usage-after-bare-label"),
+        pytest.param(b"true\n" + SSE_USAGE + b"\n[1.25..", id="usage-before-bare-label"),
+    ],
+)
+def test_round29_dotted_sse_label_preserves_raw_usage(tmp_path, raw, reset):
+    chunks = [raw, b"\ndata: [DONE]\n\n"]
+    status = "transport_error" if reset else 429
+    usage = json.loads(SSE_USAGE)["usage"]
+    path = tmp_path / "budget.jsonl"
+    _assert_untyped_429_settlement(path, chunks, reset, status, usage, 0.000021)
 
 
 @pytest.mark.parametrize(
