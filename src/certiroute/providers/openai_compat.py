@@ -4,6 +4,7 @@ import asyncio
 import json
 import math
 from codecs import BOM_UTF8
+from collections import deque
 from collections.abc import AsyncIterator, Iterator
 from json import JSONDecodeError
 from typing import cast
@@ -92,6 +93,21 @@ def iter_json_documents(text: str) -> list[object]:
     if stripped:
         take(stripped)
     return found
+
+
+def iter_json_objects(document: object, *, nested: bool) -> Iterator[dict[str, object]]:
+    """Visit decoded objects outermost first, preferring later siblings."""
+    pending: deque[object] = deque(
+        reversed(document) if isinstance(document, list) else (document,)
+    )
+    while pending:
+        item = pending.popleft()
+        if isinstance(item, dict):
+            yield item
+            if nested:
+                pending.extend(reversed(item.values()))
+        elif nested and isinstance(item, list):
+            pending.extend(reversed(item))
 
 
 _TOOL_FINISH_REASONS = frozenset({"tool_calls", "function_call"})

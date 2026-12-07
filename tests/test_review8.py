@@ -1535,6 +1535,71 @@ def test_round31_integer_label_preserves_sse_framing(tmp_path, reset, frame, pre
     _assert_untyped_429_settlement(tmp_path / "budget.jsonl", chunks, reset, status, usage, cost)
 
 
+_ROUND32_ARRAY = _ROUND31_COMPLETE_ARRAY.rstrip(b"\n")
+_ROUND32_WRAPPER = b'{"result":' + _ROUND32_ARRAY + b"}\n"
+
+
+@pytest.mark.parametrize("reset", [False, True], ids=["eof", "reset"])
+@pytest.mark.parametrize("tail", [b"", SSE_TEXT_REFUSAL], ids=["terminal", "refusal"])
+@pytest.mark.parametrize(
+    "raw,extension",
+    [
+        pytest.param(_ROUND32_WRAPPER, b"", id="standalone-wrapper"),
+        pytest.param(_ROUND32_WRAPPER, _ROUND31_BRACKET_EXTENSION, id="bracket-field"),
+        pytest.param(_ROUND32_WRAPPER, _ROUND31_WRAPPED_EXTENSION, id="array-extension-value"),
+        pytest.param(
+            b'{"result":[-7,\n' + SSE_LATER_USAGE + b"\n]}\n",
+            b'x: {"result":' + SSE_USAGE + b"\n",
+            id="multiline-wrapper-interrupted-extension",
+        ),
+        pytest.param(b"[" + _ROUND32_ARRAY + b"]\n", b"", id="nested-array"),
+        pytest.param(
+            b'{"outer":[{"inner":' + _ROUND32_ARRAY + b"}]}\n",
+            _ROUND31_BRACKET_EXTENSION,
+            id="nested-wrappers",
+        ),
+    ],
+)
+def test_round32_complete_wrapper_preserves_usage(tmp_path, reset, tail, raw, extension):
+    body = raw + extension + tail
+    chunks = [body[index : index + 7] for index in range(0, len(body), 7)]
+    status = "transport_error" if reset else 429
+    usage = json.loads(SSE_LATER_USAGE)["usage"]
+    _assert_untyped_429_settlement(
+        tmp_path / "budget.jsonl", chunks, reset, status, usage, 0.000003
+    )
+
+
+@pytest.mark.parametrize("reset", [False, True], ids=["eof", "reset"])
+@pytest.mark.parametrize("field", [b"x: ", b"[27?: "], ids=["simple-field", "bracket-field"])
+@pytest.mark.parametrize("wrapped", [False, True], ids=["object-value", "array-value"])
+@pytest.mark.parametrize("newline", [b"", b"\n"], ids=["no-newline", "newline"])
+def test_round32_extension_only_has_no_usage(tmp_path, reset, field, wrapped, newline):
+    value = b"[" + SSE_USAGE + b"]" if wrapped else SSE_USAGE
+    body = field + value + newline
+    chunks = [body[index : index + 7] for index in range(0, len(body), 7)]
+    status = "transport_error" if reset else 429
+    cost = CHEAP_HOLD if reset else 0.0
+    _assert_untyped_429_settlement(tmp_path / "budget.jsonl", chunks, reset, status, None, cost)
+
+
+@pytest.mark.parametrize("reset", [False, True], ids=["eof", "reset"])
+@pytest.mark.parametrize("number", [b"-7", b"0", b"21.5"], ids=["negative", "zero", "decimal"])
+@pytest.mark.parametrize(
+    "tail",
+    [b"", _ROUND31_EXTENSION, SSE_TEXT_REFUSAL, _ROUND31_EXTENSION + SSE_TEXT_REFUSAL],
+    ids=["no-tail", "extension", "refusal", "extension-and-refusal"],
+)
+def test_round32_closed_inner_object_preserves_usage(tmp_path, reset, number, tail):
+    body = b'{"o":{"i":[' + number + b"," + SSE_LATER_USAGE + b"]}\n" + tail
+    chunks = [body[index : index + 7] for index in range(0, len(body), 7)]
+    status = "transport_error" if reset else 429
+    usage = json.loads(SSE_LATER_USAGE)["usage"]
+    _assert_untyped_429_settlement(
+        tmp_path / "budget.jsonl", chunks, reset, status, usage, 0.000003
+    )
+
+
 @pytest.mark.parametrize(
     "body,reset,known,cost",
     [

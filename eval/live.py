@@ -24,6 +24,7 @@ import httpx
 from certiroute.providers.openai_compat import (
     accepts_nonstream_completion,
     iter_json_documents,
+    iter_json_objects,
     iter_sse_data_payloads,
     load_response_json,
 )
@@ -185,20 +186,16 @@ def _price_embedded_usage(
     documents: list[object],
     spec: dict[str, Any],
     host: str | None,
+    *,
+    nested: bool = False,
 ) -> None:
-    """Price usage that arrived whole inside a non-single-JSON body."""
+    """Price usage from complete JSON values, including wrappers in raw 429 bodies."""
     for value in reversed(documents):
-        payloads: list[dict[str, Any]] = []
-        if isinstance(value, dict):
-            payloads.append(value)
-        elif isinstance(value, list):
-            payloads.extend(item for item in value if isinstance(item, dict))
-        for payload in reversed(payloads):
-            if not isinstance(payload.get("usage"), dict):
-                continue
-            _apply_usage_price(event, payload, spec, host)
-            if event.get("cost_known"):
-                return
+        for payload in iter_json_objects(value, nested=nested):
+            if isinstance(payload.get("usage"), dict):
+                _apply_usage_price(event, payload, spec, host)
+                if event.get("cost_known"):
+                    return
 
 
 def _record_sse_response(
@@ -280,9 +277,8 @@ _SSE_EXTENSION_FIELD = re.compile(r'(?:\[[^\[\]{},"\r\n:]+\]?|[^\[\]{},"\r\n:]+)
 _SSE_EXTENSION_LINE = re.compile(r"[\r\n][ \t]*+" + _SSE_EXTENSION_FIELD.pattern)
 
 
-def _has_usage_document(document: object) -> bool:
-    payloads = document if isinstance(document, list) else (document,)
-    return any(isinstance(payload, dict) and "usage" in payload for payload in payloads)
+def _has_usage_document(document: object, *, nested: bool = True) -> bool:
+    return any("usage" in payload for payload in iter_json_objects(document, nested=nested))
 
 
 def _classify_429_prefix(prefix: bytes | bytearray) -> bool | str | None:
@@ -295,8 +291,12 @@ def _classify_429_prefix(prefix: bytes | bytearray) -> bool | str | None:
     adjacent = False
     sse: bool | None = None
     while index < len(text):
-        if not adjacent and (has_usage or sse) and _SSE_EXTENSION_FIELD.match(text, index):
-            # Once the prefix establishes a format, the extension value cannot add usage.
+        if (
+            not adjacent
+            and (index == 0 or has_usage or sse)
+            and _SSE_EXTENSION_FIELD.match(text, index)
+        ):
+            # A leading extension or one after established framing cannot supply usage.
             return text[:index] if has_usage else True
         try:
             value, end = decoder.raw_decode(text, index)
@@ -434,7 +434,7 @@ def _json_field_suffix(
                     ":" in string[0] for string in re.finditer(r'"(?:[^"\\]|\\.)*"', suffix[:end])
                 )
             )
-            has_usage = has_usage or _has_usage_document(document)
+            has_usage = has_usage or _has_usage_document(document, nested=rate_limited)
         if not first:
             adjacent.add(suffix[0])
         first = False
@@ -588,8 +588,9 @@ def _record_response(
     """Record usage and report whether a refusal body arrived complete."""
     content_type = response.headers.get("content-type", "")
     media_type = content_type.partition(";")[0].strip().lower()
+    rate_limited = response.status_code == 429
     classification = media_type == "text/event-stream" or _classify_response_body(
-        received, untyped=not media_type, rate_limited=response.status_code == 429
+        received, untyped=not media_type, rate_limited=rate_limited
     )
     if classification is True:
         return _record_sse_response(event, received, spec, host)
@@ -610,18 +611,18 @@ def _record_response(
         for field in ("id", "provider"):
             if isinstance(payload.get(field), str):
                 event["upstream_" + field] = payload[field]
-        _apply_usage_price(event, payload, spec, host)
-        return complete
-    try:
-        # Decode the complete UTF-8 prefix when the read ends mid-character.
-        if isinstance(classification, str):
-            text = classification
-        else:
-            text, _ = utf_8_decode(received, "strict", False)
-        documents = iter_json_documents(text)
-    except (ValueError, RecursionError):
-        return complete
-    _price_embedded_usage(event, documents, spec, host)
+        documents: list[object] = [payload]
+    else:
+        try:
+            # Decode the complete UTF-8 prefix when the read ends mid-character.
+            if isinstance(classification, str):
+                text = classification
+            else:
+                text, _ = utf_8_decode(received, "strict", False)
+            documents = iter_json_documents(text)
+        except (ValueError, RecursionError):
+            return complete
+    _price_embedded_usage(event, documents, spec, host, nested=rate_limited)
     return complete
 
 
