@@ -271,12 +271,13 @@ def _closed_bracket_label_end(text: str, *, allow_unterminated_string: bool = Fa
 
 
 _OPEN_BRACKET_LABEL = re.compile(
-    r"\[[ \t]*(?:(?P<dotted>(?:[+-][ \t]*)?[0-9]*[ \t]*\.[\w.-]*)|"
-    r"(?:-[ \t]*)?[0-9]+(?:[-_][\w.-]+|[^\W\d_][\w.-]*)?)"
+    r"\[[ \t]*(?:[+-][ \t]*)?(?:[0-9]*[ \t]*\.[\w.-]*|"
+    r"[0-9]+(?:[-_][\w.-]+|[^\W\d_][\w.-]*)?)"
     r"(?:[ \t]+[\w.-]+)*[ \t]*(?=:|[\r\n]|\Z)"
 )
 # A colon before any JSON member syntax can mark an extension field.
 _SSE_EXTENSION_FIELD = re.compile(r'(?:\[[^\[\]{},"\r\n:]+\]?|[^\[\]{},"\r\n:]+):')
+_SSE_EXTENSION_LINE = re.compile(r"[\r\n][ \t]*+" + _SSE_EXTENSION_FIELD.pattern)
 
 
 def _has_usage_document(document: object) -> bool:
@@ -304,27 +305,23 @@ def _classify_429_prefix(prefix: bytes | bytearray) -> bool | str | None:
             label = _OPEN_BRACKET_LABEL.match(fragment)
             if label is not None:
                 remainder = fragment[label.end() :]
-                dotted = label["dotted"] is not None and not adjacent
                 if remainder.startswith(":"):
                     return True if not adjacent else sse
-                if dotted:
-                    if has_usage or not remainder:
+                if not adjacent:
+                    if not remainder:
                         return not has_usage
                     next_value = remainder.lstrip(" \t\r\n")
                     if not next_value.startswith((",", "]")):
-                        # Skip the bare label and check for standalone JSON.
-                        # An array continuation still needs the raw recovery below.
+                        # A bare label can precede SSE fields or standalone JSON.
                         sse = True
                         index = len(text) - len(next_value)
                         continue
-            if (
-                fragment.startswith("[")
-                and text[index : error.pos].rstrip(" \t").endswith(("\r", "\n"))
-                and _SSE_EXTENSION_FIELD.match(text, error.pos)
+            if fragment.startswith(("[", "{")) and (
+                extension := _SSE_EXTENSION_LINE.search(text, index)
             ):
-                # An extension can follow an array missing its closing bracket.
-                # Recover only the array elements before the field.
-                raw = text[: error.pos]
+                # A failed decode can stop inside a field name or before the field.
+                # Bound recovery at the extension line, including for nested JSON.
+                raw = text[: extension.start()]
                 if has_usage or any(
                     _has_usage_document(item) for item in iter_json_documents(raw[index:])
                 ):
@@ -460,17 +457,17 @@ def _classify_response_body(
     terminal_sibling = rb"(?:e|ev|eve|even|event|i|id|r|re|ret|retr|retry)[\r\n]*\Z"
     terminal_field = terminal_data + rb"|" + terminal_sibling
     framing = re.search(rb"[\r\n](?:" + field + rb"|" + terminal_field + rb")", start)
-    if framing is None:
-        return False
-    json_start = rb'(?:"|\{\s*["}]|\[\s*(?:[\[\]{"0-9-]|true\b|false\b|null\b))'
-    prefix = start[: framing.start()]
-    first_line, *following = re.split(rb"[\r\n]+", prefix, maxsplit=1)
+    prefix = start[: framing.start()] if framing else start
     if rate_limited:
         try:
             if (classification := _classify_429_prefix(prefix)) is not None:
                 return classification
         except (ValueError, RecursionError):
             pass
+    if framing is None:
+        return False
+    json_start = rb'(?:"|\{\s*["}]|\[\s*(?:[\[\]{"0-9-]|true\b|false\b|null\b))'
+    first_line, *following = re.split(rb"[\r\n]+", prefix, maxsplit=1)
     scalar = rb"(?:true|false|null|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)"
     spaced_scalar = scalar + rb"[ \t]+"
     json_after_scalars = rb"(?:" + scalar + rb"[ \t\r\n]+)*(?P<document>" + json_start + rb")"
