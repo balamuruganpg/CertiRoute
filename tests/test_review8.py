@@ -1201,11 +1201,11 @@ def test_untyped_429_settlement(tmp_path, reset, chunks, has_usage, complete_ref
     status = "transport_error" if reset and not complete_refusal else 429
     cost = 0.000021 if has_usage else (0 if status == 429 else CHEAP_HOLD)
     usage = json.loads(SSE_USAGE)["usage"] if has_usage else None
-    _assert_untyped_429_settlement(tmp_path / "budget.jsonl", chunks, reset, status, usage, cost)
+    _assert_429_settlement(tmp_path / "budget.jsonl", chunks, reset, status, usage, cost)
 
 
-def _assert_untyped_429_settlement(path, chunks, reset, status, usage, cost):
-    attempt = _run_meter(path, _sse_429(chunks, reset, typed=False), reset=reset)
+def _assert_429_settlement(path, chunks, reset, status, usage, cost, *, typed=False):
+    attempt = _run_meter(path, _sse_429(chunks, reset, typed=typed), reset=reset)
     known = usage is not None or status == 429
     assert attempt["status"] == status
     if reset:
@@ -1255,7 +1255,7 @@ def test_round29_dotted_sse_label_framing(tmp_path, prefix, multiline, reset):
         cost = 0
     status = "transport_error" if reset and multiline else 429
     chunks = [prefix, frame, SSE_TEXT_REFUSAL]
-    _assert_untyped_429_settlement(tmp_path / "budget.jsonl", chunks, reset, status, usage, cost)
+    _assert_429_settlement(tmp_path / "budget.jsonl", chunks, reset, status, usage, cost)
 
 
 @pytest.mark.parametrize("reset", [False, True], ids=["eof", "reset"])
@@ -1279,7 +1279,7 @@ def test_round29_dotted_sse_label_ignores_extension_usage(tmp_path, prefix, lowe
     status = "transport_error" if reset and lower_frame else 429
     usage = json.loads(SSE_LATER_USAGE)["usage"] if lower_frame else None
     cost = 0.000003 if lower_frame else 0
-    _assert_untyped_429_settlement(tmp_path / "budget.jsonl", chunks, reset, status, usage, cost)
+    _assert_429_settlement(tmp_path / "budget.jsonl", chunks, reset, status, usage, cost)
 
 
 @pytest.mark.parametrize("reset", [False, True], ids=["eof", "reset"])
@@ -1298,7 +1298,7 @@ def test_round29_dotted_sse_label_preserves_raw_usage(tmp_path, raw, reset):
     status = "transport_error" if reset else 429
     usage = json.loads(SSE_USAGE)["usage"]
     path = tmp_path / "budget.jsonl"
-    _assert_untyped_429_settlement(path, chunks, reset, status, usage, 0.000021)
+    _assert_429_settlement(path, chunks, reset, status, usage, 0.000021)
 
 
 _ESCAPED_QUOTE_SCALAR = rb'"\""'
@@ -1329,9 +1329,7 @@ def test_round30_numeric_array_preserves_usage_before_extension(
     chunks = [leading + raw, extension, SSE_TEXT_REFUSAL]
     status = "transport_error" if reset else 429
     usage = json.loads(SSE_LATER_USAGE)["usage"]
-    _assert_untyped_429_settlement(
-        tmp_path / "budget.jsonl", chunks, reset, status, usage, 0.000003
-    )
+    _assert_429_settlement(tmp_path / "budget.jsonl", chunks, reset, status, usage, 0.000003)
 
 
 @pytest.mark.parametrize("reset", [False, True], ids=["eof", "reset"])
@@ -1378,7 +1376,7 @@ def test_round30_open_bracket_label_preserves_sse_framing(tmp_path, reset, billa
     body = prefix + frame + SSE_TEXT_REFUSAL
     chunks = [body[index : index + 7] for index in range(0, len(body), 7)]
     status = "transport_error" if reset and billable else 429
-    _assert_untyped_429_settlement(tmp_path / "budget.jsonl", chunks, reset, status, usage, cost)
+    _assert_429_settlement(tmp_path / "budget.jsonl", chunks, reset, status, usage, cost)
 
 
 _ROUND31_EXTENSION = b"x: " + SSE_USAGE + b"\n"
@@ -1483,7 +1481,7 @@ _ROUND31_PENDING_ARRAY = b"[1.25,\n" + SSE_LATER_USAGE + b",\n"
 def test_round31_raw_usage_stops_at_extension(tmp_path, reset, raw, extension, tail):
     status = "transport_error" if reset else 429
     usage = json.loads(SSE_LATER_USAGE)["usage"]
-    _assert_untyped_429_settlement(
+    _assert_429_settlement(
         tmp_path / "budget.jsonl", [raw, extension, tail], reset, status, usage, 0.000003
     )
 
@@ -1532,7 +1530,7 @@ def test_round31_integer_label_preserves_sse_framing(tmp_path, reset, frame, pre
     status = "transport_error" if reset and billable else 429
     usage = json.loads(SSE_LATER_USAGE)["usage"] if billable else None
     cost = 0.000003 if billable else 0
-    _assert_untyped_429_settlement(tmp_path / "budget.jsonl", chunks, reset, status, usage, cost)
+    _assert_429_settlement(tmp_path / "budget.jsonl", chunks, reset, status, usage, cost)
 
 
 _ROUND32_ARRAY = _ROUND31_COMPLETE_ARRAY.rstrip(b"\n")
@@ -1565,9 +1563,7 @@ def test_round32_complete_wrapper_preserves_usage(tmp_path, reset, tail, raw, ex
     chunks = [body[index : index + 7] for index in range(0, len(body), 7)]
     status = "transport_error" if reset else 429
     usage = json.loads(SSE_LATER_USAGE)["usage"]
-    _assert_untyped_429_settlement(
-        tmp_path / "budget.jsonl", chunks, reset, status, usage, 0.000003
-    )
+    _assert_429_settlement(tmp_path / "budget.jsonl", chunks, reset, status, usage, 0.000003)
 
 
 @pytest.mark.parametrize("reset", [False, True], ids=["eof", "reset"])
@@ -1580,7 +1576,7 @@ def test_round32_extension_only_has_no_usage(tmp_path, reset, field, wrapped, ne
     chunks = [body[index : index + 7] for index in range(0, len(body), 7)]
     status = "transport_error" if reset else 429
     cost = CHEAP_HOLD if reset else 0.0
-    _assert_untyped_429_settlement(tmp_path / "budget.jsonl", chunks, reset, status, None, cost)
+    _assert_429_settlement(tmp_path / "budget.jsonl", chunks, reset, status, None, cost)
 
 
 @pytest.mark.parametrize("reset", [False, True], ids=["eof", "reset"])
@@ -1595,9 +1591,217 @@ def test_round32_closed_inner_object_preserves_usage(tmp_path, reset, number, ta
     chunks = [body[index : index + 7] for index in range(0, len(body), 7)]
     status = "transport_error" if reset else 429
     usage = json.loads(SSE_LATER_USAGE)["usage"]
-    _assert_untyped_429_settlement(
-        tmp_path / "budget.jsonl", chunks, reset, status, usage, 0.000003
+    _assert_429_settlement(tmp_path / "budget.jsonl", chunks, reset, status, usage, 0.000003)
+
+
+_ROUND33_DEEPER_USAGE = b'{"r":[' + SSE_USAGE + b",[" + SSE_LATER_USAGE + b"]]"
+_ROUND33_QUOTED_EXTENSION = b'"trace": ' + SSE_USAGE + b"\n"
+_ROUND33_ARRAY_EXTENSION = b"[0,0]: " + SSE_USAGE + b"\n"
+_ROUND33_BRACKET_EXTENSION = b"[49?: " + SSE_USAGE + b"\n"
+
+
+def _round33_event(payload):
+    return b"data: {\ndata: " + payload[1:-1] + b"\ndata: }\n\n"
+
+
+_ROUND33_LOW_EVENT = _round33_event(SSE_LATER_USAGE)
+_ROUND33_UNFINISHED = b'{"r":[' + SSE_LATER_USAGE + b"\n"
+_ROUND33_ARRAY_PREFIX = b"[" + SSE_LATER_USAGE + b",\n"
+_ROUND33_OBJECT_PREFIX = b'{"r":' + SSE_LATER_USAGE + b"\n"
+
+
+@pytest.mark.parametrize("reset", [False, True], ids=["eof", "reset"])
+@pytest.mark.parametrize(
+    "body,payload,complete_refusal",
+    [
+        pytest.param(
+            _ROUND33_DEEPER_USAGE + b"}\n", SSE_LATER_USAGE, False, id="later-deeper-array"
+        ),
+        pytest.param(
+            _ROUND33_DEEPER_USAGE + b"}\n" + _ROUND33_LOW_EVENT,
+            SSE_LATER_USAGE,
+            False,
+            id="later-deeper-array-before-event",
+        ),
+        pytest.param(
+            _ROUND33_DEEPER_USAGE + b"\n",
+            SSE_LATER_USAGE,
+            False,
+            id="later-deeper-array-in-unfinished-object",
+        ),
+        pytest.param(
+            b'{"a":' + SSE_USAGE + b',"b":{"nested":' + SSE_LATER_USAGE + b"}}",
+            SSE_LATER_USAGE,
+            False,
+            id="later-deeper-object",
+        ),
+        pytest.param(
+            _ROUND33_UNFINISHED + SSE_TEXT_REFUSAL + _ROUND31_EXTENSION,
+            SSE_LATER_USAGE,
+            False,
+            id="extension-after-refusal-and-unfinished-wrapper",
+        ),
+        pytest.param(
+            b'{"r":[[' + SSE_LATER_USAGE + b"]]}\n" + SSE_TEXT_REFUSAL + _ROUND31_EXTENSION,
+            SSE_LATER_USAGE,
+            False,
+            id="extension-after-refusal-and-complete-wrapper",
+        ),
+        pytest.param(_ROUND33_QUOTED_EXTENSION, None, False, id="leading-quoted-field"),
+        pytest.param(_ROUND33_ARRAY_EXTENSION, None, False, id="leading-array-field"),
+        pytest.param(SSE_USAGE + b": ignored\n", None, False, id="leading-usage-object-field"),
+        pytest.param(
+            _ROUND33_ARRAY_PREFIX + _ROUND33_QUOTED_EXTENSION,
+            SSE_LATER_USAGE,
+            False,
+            id="quoted-field-in-unfinished-array",
+        ),
+        pytest.param(
+            _ROUND33_ARRAY_PREFIX + _ROUND33_QUOTED_EXTENSION + _ROUND31_EXTENSION,
+            SSE_LATER_USAGE,
+            False,
+            id="quoted-field-before-second-extension",
+        ),
+        pytest.param(
+            b"[" + _ROUND33_ARRAY_PREFIX[:-2] + b"],]\n" + _ROUND33_QUOTED_EXTENSION,
+            SSE_LATER_USAGE,
+            False,
+            id="quoted-field-after-malformed-array",
+        ),
+        pytest.param(
+            _ROUND33_OBJECT_PREFIX + _ROUND33_QUOTED_EXTENSION,
+            SSE_LATER_USAGE,
+            False,
+            id="quoted-field-in-unfinished-object",
+        ),
+        pytest.param(
+            _ROUND33_OBJECT_PREFIX + _ROUND33_ARRAY_EXTENSION + b'"tail":' + SSE_USAGE + b"\n",
+            SSE_LATER_USAGE,
+            False,
+            id="array-field-before-another-json-looking-line",
+        ),
+        *[
+            pytest.param(
+                scalar + b"\n" + _ROUND31_EXTENSION, None, False, id=f"{name}-before-extension"
+            )
+            for name, scalar in [
+                ("zero", b"0"),
+                ("decimal", b"-1.5"),
+                ("boolean", b"true"),
+                ("null", b"null"),
+                ("string", b'"label"'),
+            ]
+        ],
+        pytest.param(b"0\n" + _ROUND33_BRACKET_EXTENSION, None, False, id="scalar-bracket-field"),
+        pytest.param(
+            b"0\n" + _ROUND33_BRACKET_EXTENSION + SSE_TEXT_REFUSAL,
+            None,
+            True,
+            id="scalar-bracket-field-before-refusal",
+        ),
+        pytest.param(
+            b"0\n" + _ROUND33_BRACKET_EXTENSION + _ROUND33_LOW_EVENT,
+            SSE_LATER_USAGE,
+            False,
+            id="scalar-bracket-field-before-usage",
+        ),
+        *[
+            pytest.param(
+                unfinished + b"\n" + _ROUND33_LOW_EVENT,
+                SSE_LATER_USAGE,
+                False,
+                id=f"sse-after-usage-free-{name}",
+            )
+            for name, unfinished in [
+                ("open-array", b'{"r":[{"result":40}'),
+                ("closed-array", b'{"r":[{"result":40}]'),
+                ("nested-array-member", b'{"r":[{"entry":[[{"result":40}]]}'),
+                ("inner-wrapper", b'{"r":{"entry":[{"result":40}]}'),
+                ("two-array-members", b'{"r":[{"result":100},{"result":40}'),
+                ("two-object-members", b'{"a":{"result":100},"b":{"result":40}'),
+                ("deeper-member", b'{"r":[{"result":100},{"nested":[{"result":40}]}]'),
+            ]
+        ],
+    ],
+)
+def test_round33_429_regression(tmp_path, reset, body, payload, complete_refusal):
+    _assert_round33_429(tmp_path, body, reset, payload, complete_refusal=complete_refusal)
+
+
+def _assert_round33_429(tmp_path, body, reset, payload, *, complete_refusal=False, typed=False):
+    chunks = [body[index : index + 7] for index in range(0, len(body), 7)]
+    status = "transport_error" if reset and not complete_refusal else 429
+    usage = json.loads(payload)["usage"] if payload else None
+    if payload is None:
+        cost = CHEAP_HOLD if status == "transport_error" else 0.0
+    else:
+        cost = 0.000003 if payload == SSE_LATER_USAGE else 0.000021
+    _assert_429_settlement(
+        tmp_path / "budget.jsonl", chunks, reset, status, usage, cost, typed=typed
     )
+
+
+@pytest.mark.parametrize("reset", [False, True], ids=["eof", "reset"])
+@pytest.mark.parametrize(
+    "body,typed,payload",
+    [
+        pytest.param(
+            b'{"r":[' + SSE_USAGE + b"," + SSE_LATER_USAGE + b"]}\n",
+            False,
+            SSE_LATER_USAGE,
+            id="equal-depth",
+        ),
+        pytest.param(
+            SSE_LATER_USAGE[:-1] + b',"r":[' + SSE_USAGE + b"]}\n",
+            False,
+            SSE_LATER_USAGE,
+            id="direct-usage",
+        ),
+        pytest.param(
+            b"[" + SSE_USAGE + b',\n{\n"child":' + SSE_LATER_USAGE + b"\n}\n",
+            False,
+            SSE_LATER_USAGE,
+            id="member-of-closed-multiline-object",
+        ),
+        pytest.param(
+            _ROUND33_UNFINISHED + SSE_TEXT_REFUSAL, False, SSE_LATER_USAGE, id="raw-before-refusal"
+        ),
+        pytest.param(
+            _ROUND33_UNFINISHED + _ROUND31_EXTENSION + SSE_TEXT_REFUSAL,
+            False,
+            SSE_LATER_USAGE,
+            id="raw-before-extension-and-refusal",
+        ),
+        pytest.param(
+            b"event: error\n" + _ROUND33_QUOTED_EXTENSION, False, None, id="standard-field"
+        ),
+        pytest.param(_ROUND33_QUOTED_EXTENSION, True, None, id="typed-extension"),
+        pytest.param(
+            _ROUND33_ARRAY_PREFIX + _ROUND31_EXTENSION,
+            False,
+            SSE_LATER_USAGE,
+            id="ordinary-field-in-unfinished-array",
+        ),
+        pytest.param(
+            b'{"r":[{"result":40}]}\n' + _ROUND33_LOW_EVENT,
+            False,
+            SSE_LATER_USAGE,
+            id="sse-after-finished-wrapper",
+        ),
+        *[
+            pytest.param(
+                _ROUND33_LOW_EVENT + extension + _round33_event(SSE_USAGE),
+                typed,
+                SSE_USAGE,
+                id=f"newest-sse-{ext_name}-{media_type}",
+            )
+            for extension, ext_name in [(b"", "adjacent"), (_ROUND31_EXTENSION, "extension")]
+            for typed, media_type in [(False, "untyped"), (True, "typed")]
+        ],
+    ],
+)
+def test_round33_429_controls(tmp_path, reset, body, typed, payload):
+    _assert_round33_429(tmp_path, body, reset, payload, typed=typed)
 
 
 @pytest.mark.parametrize(

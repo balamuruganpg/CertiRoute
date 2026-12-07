@@ -4,7 +4,6 @@ import asyncio
 import json
 import math
 from codecs import BOM_UTF8
-from collections import deque
 from collections.abc import AsyncIterator, Iterator
 from json import JSONDecodeError
 from typing import cast
@@ -60,54 +59,52 @@ def iter_json_documents(text: str) -> list[object]:
     Concatenated objects are included. A truncated value is skipped; this
     does not guess a number that was cut off.
     """
+    return [value for _, _, value in iter_json_document_spans(text)]
+
+
+def iter_json_document_spans(text: str) -> Iterator[tuple[int, int, object]]:
+    """Yield complete JSON values with their start and end offsets."""
     decoder = json.JSONDecoder(
         parse_float=_reject_nonfinite_float,
         parse_constant=_reject_nonfinite_token,
     )
-    found: list[object] = []
-
-    def absorb(fragment: str) -> None:
-        index = 0
-        length = len(fragment)
-        while index < length:
-            if fragment[index] not in "{[":
-                index += 1
-                continue
-            try:
-                value, end = decoder.raw_decode(fragment, index)
-            except JSONDecodeError:
-                index += 1
-                continue
-            found.append(value)
-            index = end
-
-    def take(fragment: str) -> None:
-        if not fragment or fragment == "[DONE]":
+    index = len(text) - len(text.lstrip())
+    text = text.rstrip()
+    if index >= len(text) or text[index:] == "[DONE]":
+        return
+    try:
+        value, end = decoder.raw_decode(text, index)
+    except JSONDecodeError:
+        pass
+    else:
+        if end == len(text):
+            yield index, end, value
             return
-        try:
-            found.append(decoder.decode(fragment))
-        except JSONDecodeError:
-            absorb(fragment)
 
-    stripped = text.strip()
-    if stripped:
-        take(stripped)
-    return found
+    while index < len(text):
+        if text[index] not in "{[":
+            index += 1
+            continue
+        try:
+            value, end = decoder.raw_decode(text, index)
+        except JSONDecodeError:
+            index += 1
+            continue
+        yield index, end, value
+        index = end
 
 
 def iter_json_objects(document: object, *, nested: bool) -> Iterator[dict[str, object]]:
-    """Visit decoded objects outermost first, preferring later siblings."""
-    pending: deque[object] = deque(
-        reversed(document) if isinstance(document, list) else (document,)
-    )
+    """Visit each object before its descendants, starting with later siblings."""
+    pending: list[object] = list(document) if isinstance(document, list) else [document]
     while pending:
-        item = pending.popleft()
+        item = pending.pop()
         if isinstance(item, dict):
             yield item
             if nested:
-                pending.extend(reversed(item.values()))
+                pending.extend(item.values())
         elif nested and isinstance(item, list):
-            pending.extend(reversed(item))
+            pending.extend(item)
 
 
 _TOOL_FINISH_REASONS = frozenset({"tool_calls", "function_call"})

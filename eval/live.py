@@ -23,6 +23,7 @@ import httpx
 
 from certiroute.providers.openai_compat import (
     accepts_nonstream_completion,
+    iter_json_document_spans,
     iter_json_documents,
     iter_json_objects,
     iter_sse_data_payloads,
@@ -274,16 +275,60 @@ _OPEN_BRACKET_LABEL = re.compile(
 )
 # A colon before any JSON member syntax can mark an extension field.
 _SSE_EXTENSION_FIELD = re.compile(r'(?:\[[^\[\]{},"\r\n:]+\]?|[^\[\]{},"\r\n:]+):')
-_SSE_EXTENSION_LINE = re.compile(r"[\r\n][ \t]*+" + _SSE_EXTENSION_FIELD.pattern)
+_SSE_LINE_START = re.compile(r"[\r\n]+[ \t]*")
+
+
+def _json_field_colon(text: str, start: int, end: int) -> int | None:
+    """Find a separator after a JSON-shaped name on the same line."""
+    colon = re.compile(r"[ \t]*:").match(text, end)
+    if colon and "\n" not in text[start:end] and "\r" not in text[start:end]:
+        return colon.end() - 1
+    return None
+
+
+def _sse_extension_colon(text: str, index: int, decoder: json.JSONDecoder) -> int | None:
+    if field := _SSE_EXTENSION_FIELD.match(text, index):
+        return field.end() - 1
+    if text[index : index + 1] not in ('"', "[", "{"):
+        return None
+    try:
+        _, end = decoder.raw_decode(text, index)
+    except json.JSONDecodeError:
+        return None
+    return _json_field_colon(text, index, end)
 
 
 def _has_usage_document(document: object, *, nested: bool = True) -> bool:
     return any("usage" in payload for payload in iter_json_objects(document, nested=nested))
 
 
-def _classify_429_prefix(prefix: bytes | bytearray) -> bool | str | None:
+def _bound_incomplete_429(
+    fragment: str, decoder: json.JSONDecoder, error_pos: int, has_usage: bool
+) -> tuple[int, bool] | None:
+    """Find the first extension outside complete JSON documents."""
+    documents = iter_json_document_spans(fragment)
+    document = None
+    for line in _SSE_LINE_START.finditer(fragment):
+        field_start = line.end()
+        colon = _sse_extension_colon(fragment, field_start, decoder)
+        if colon is None:
+            continue
+        if document is None:
+            document = next(documents, None)
+        while document is not None and document[1] <= field_start:
+            has_usage = has_usage or _has_usage_document(document[2])
+            document = next(documents, None)
+        if document is not None and document[0] < field_start < document[1]:
+            continue
+        if fragment[field_start] == '"' and colon < error_pos and not has_usage:
+            # A quoted name accepted by the unfinished object can be its first usage member.
+            continue
+        return line.start(), has_usage
+    return None
+
+
+def _classify_429_prefix(text: str, *, framed: bool) -> bool | str | None:
     """Classify a prefix as SSE, raw JSON, bounded raw JSON, or still ambiguous."""
-    text, _ = utf_8_decode(prefix, "strict", False)
     text = text.rstrip(" \t\r\n")
     decoder = json.JSONDecoder()
     index = 0
@@ -291,12 +336,7 @@ def _classify_429_prefix(prefix: bytes | bytearray) -> bool | str | None:
     adjacent = False
     sse: bool | None = None
     while index < len(text):
-        if (
-            not adjacent
-            and (index == 0 or has_usage or sse)
-            and _SSE_EXTENSION_FIELD.match(text, index)
-        ):
-            # A leading extension or one after established framing cannot supply usage.
+        if not adjacent and _SSE_EXTENSION_FIELD.match(text, index):
             return text[:index] if has_usage else True
         try:
             value, end = decoder.raw_decode(text, index)
@@ -317,16 +357,10 @@ def _classify_429_prefix(prefix: bytes | bytearray) -> bool | str | None:
                         index = len(text) - len(next_value)
                         continue
             if fragment.startswith(("[", "{")) and (
-                extension := _SSE_EXTENSION_LINE.search(text, index)
+                bound := _bound_incomplete_429(fragment, decoder, error.pos - index, has_usage)
             ):
-                # A failed decode can stop inside a field name or before the field.
-                # Bound recovery at the extension line, including for nested JSON.
-                raw = text[: extension.start()]
-                if has_usage or any(
-                    _has_usage_document(item) for item in iter_json_documents(raw[index:])
-                ):
-                    return raw
-                return True
+                end, recovered_usage = bound
+                return text[: index + end] if recovered_usage else True
             unterminated_string = error.msg == "Unterminated string starting at"
             cut_unicode_escape = (
                 error.msg == r"Invalid \uXXXX escape"
@@ -352,7 +386,7 @@ def _classify_429_prefix(prefix: bytes | bytearray) -> bool | str | None:
                     _has_usage_document(item) for item in iter_json_documents(fragment)
                 ):
                     return False
-                return sse
+                return True if framed else sse
             if (
                 has_usage
                 and (container_boundary or text[index - 1] == '"')
@@ -366,6 +400,8 @@ def _classify_429_prefix(prefix: bytes | bytearray) -> bool | str | None:
             ):
                 return False
             return sse
+        if not adjacent and _json_field_colon(text, index, end) is not None:
+            return text[:index] if has_usage else True
         load_response_json(text[index:end])
         has_usage = has_usage or _has_usage_document(value)
         if end == len(text):
@@ -460,7 +496,12 @@ def _classify_response_body(
     prefix = start[: framing.start()] if framing else start
     if rate_limited:
         try:
-            if (classification := _classify_429_prefix(prefix)) is not None:
+            prefix_text, _ = utf_8_decode(prefix, "strict", False)
+            classification = _classify_429_prefix(prefix_text, framed=framing is not None)
+            if classification is False and framing:
+                # Raw recovery ends where SSE framing begins.
+                return prefix_text
+            if classification is not None:
                 return classification
         except (ValueError, RecursionError):
             pass
