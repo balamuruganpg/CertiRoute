@@ -319,6 +319,7 @@ def _sse_extension_colon(text: str, index: int, decoder: json.JSONDecoder) -> in
     if first not in ('"', "[", "{"):
         return None
     end = index
+    only_placeholders = True
     while True:
         document = None
         bracket_at = end
@@ -343,16 +344,64 @@ def _sse_extension_colon(text: str, index: int, decoder: json.JSONDecoder) -> in
         gap = _SSE_BRACKET_CONTINUATION.match(text, end)
         if first != "[" or gap is None:
             return _json_field_colon(text, index, end)
-        if bracket_at == index and gap.end() != end and _has_usage_document(document):
-            # Whitespace after a leading usage array starts a separate field.
-            # A later usage-shaped bracket is still part of the field name.
+        if (
+            gap.end() != end
+            and _has_usage_document(document)
+            and (bracket_at == index or only_placeholders)
+        ):
+            # Whitespace after a usage array starts a separate field when that
+            # array leads the line or follows only placeholder arrays. A
+            # usage-shaped bracket after a plain label stays in the field name.
             return None
+        if not _placeholder_usage_array(document):
+            only_placeholders = False
         end = gap.end()
 
 
+# Finite stand-in rates. Token priceability does not depend on the caller's prices.
+_TOKEN_PRICE_PROBE: dict[str, Any] = {"input": 1, "output": 1}
+
+
+def _provider_reported_charge(usage: dict[str, Any]) -> bool:
+    """True for a cost ``_apply_usage_price`` can record without token counts."""
+    billed = usage.get("cost")
+    if (
+        isinstance(billed, (int, float))
+        and not isinstance(billed, bool)
+        and math.isfinite(billed)
+        and billed >= 0
+    ):
+        return True
+    ticks = usage.get("cost_in_usd_ticks")
+    return type(ticks) is int and 0 <= ticks <= 10**15
+
+
 def _usage_placeholder(value: object) -> bool:
-    """Null and ``{}`` carry no token usage and must not bound recovery."""
-    return value is None or value == {}
+    """Usage with nothing to price must not bound recovery.
+
+    Non-objects, null token fields, and objects ``_settle_token_usage`` cannot
+    price are placeholders. Whole-number token fields, including zeros, are a
+    real usage document. A provider cost or xAI tick count is one too.
+    """
+    if not isinstance(value, dict):
+        return True
+    if _settle_token_usage(value, _TOKEN_PRICE_PROBE) is not None:
+        return False
+    return not _provider_reported_charge(value)
+
+
+def _placeholder_usage_array(document: object) -> bool:
+    """An array whose usage members are all placeholders, and it has one."""
+    if not isinstance(document, list):
+        return False
+    saw_usage = False
+    for payload in iter_json_objects(document, nested=True):
+        if "usage" not in payload:
+            continue
+        if not _usage_placeholder(payload["usage"]):
+            return False
+        saw_usage = True
+    return saw_usage
 
 
 def _has_usage_document(document: object, *, nested: bool = True) -> bool:
