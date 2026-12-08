@@ -1877,6 +1877,96 @@ def test_round35_429_controls(tmp_path, reset, body, typed, payload):
     _assert_round33_429(tmp_path, body, reset, payload, typed=typed)
 
 
+@pytest.mark.parametrize("reset", [False, True], ids=["eof", "reset"])
+@pytest.mark.parametrize(
+    "name",
+    [
+        pytest.param(b"[trace[west]]", id="nested-brackets"),
+        pytest.param(b"[trace] [west]", id="spaced-textual-brackets"),
+        pytest.param(b"[:west]", id="leading-colon"),
+        pytest.param(b"[trace, west:zone]", id="comma-before-colon"),
+    ],
+)
+@pytest.mark.parametrize(
+    "prefix,suffix,payload",
+    [
+        pytest.param(b"", b"", None, id="field-only"),
+        pytest.param(SSE_LATER_USAGE + b"\n", b"", SSE_LATER_USAGE, id="after-raw-usage"),
+        pytest.param(b"[" + SSE_LATER_USAGE + b",\n", b"", SSE_LATER_USAGE, id="unfinished-array"),
+        pytest.param(b"[null,\n", _ROUND33_LOW_EVENT, SSE_LATER_USAGE, id="before-sse"),
+    ],
+)
+def test_round36_429_bracketed_vendor_fields(tmp_path, reset, name, prefix, suffix, payload):
+    body = prefix + name + b": " + SSE_USAGE + b"\n" + suffix
+    _assert_round33_429(tmp_path, body, reset, payload)
+
+
+@pytest.mark.parametrize("reset", [False, True], ids=["eof", "reset"])
+@pytest.mark.parametrize("gap", [b" ", b"\t"], ids=["space", "tab"])
+@pytest.mark.parametrize(
+    "prefix,suffix",
+    [
+        pytest.param(b"[" + SSE_LATER_USAGE + b",\n", b"", id="unfinished-array"),
+        pytest.param(b"[null,\n", _ROUND33_LOW_EVENT, id="before-sse"),
+    ],
+)
+def test_round36_429_spaced_numeric_vendor_field(tmp_path, reset, gap, prefix, suffix):
+    body = prefix + b"[1]" + gap + b"[2]: " + SSE_USAGE + b"\n" + suffix
+    _assert_round33_429(tmp_path, body, reset, SSE_LATER_USAGE)
+
+
+@pytest.mark.parametrize("reset", [False, True], ids=["eof", "reset"])
+@pytest.mark.parametrize(
+    "body,payload",
+    [
+        pytest.param(b"[1] [2]: " + SSE_USAGE + b"\n", None, id="spaced-numeric-field-only"),
+        pytest.param(
+            SSE_LATER_USAGE + b"\n[1] [2]: " + SSE_USAGE + b"\n",
+            SSE_LATER_USAGE,
+            id="spaced-numeric-field-after-raw-usage",
+        ),
+        pytest.param(b"[1] [[" + SSE_LATER_USAGE + b"]]\n", SSE_LATER_USAGE, id="raw-arrays"),
+        pytest.param(
+            b"[" + SSE_LATER_USAGE + b"] [2]: " + SSE_USAGE + b"\n",
+            SSE_LATER_USAGE,
+            id="raw-array-before-bracket-field",
+        ),
+        *[
+            pytest.param(
+                b"[" + SSE_LATER_USAGE + b",\n" + name + b": " + SSE_USAGE + b"\n",
+                SSE_LATER_USAGE,
+                id=label,
+            )
+            for name, label in [
+                (b"[trace]", "plain-bracket"),
+                (b"[1][2]", "adjacent-brackets"),
+                (b"[1]\n[2]", "brackets-on-separate-lines"),
+                (b"[trace:west]", "simple-internal-colon"),
+                (b"[trace:west, zone]", "colon-before-comma"),
+                (b'["trace:west"]', "quoted-internal-colon"),
+            ]
+        ],
+    ],
+)
+def test_round36_429_raw_controls(tmp_path, reset, body, payload):
+    _assert_round33_429(tmp_path, body, reset, payload)
+
+
+@pytest.mark.parametrize("reset", [False, True], ids=["eof", "reset"])
+@pytest.mark.parametrize("typed", [False, True], ids=["untyped", "typed"])
+@pytest.mark.parametrize(
+    "field", [b"", b"[trace[west]]: " + SSE_USAGE + b"\n"], ids=["adjacent", "field"]
+)
+@pytest.mark.parametrize(
+    "first,last",
+    [(SSE_USAGE, SSE_LATER_USAGE), (SSE_LATER_USAGE, SSE_USAGE)],
+    ids=["lower-last", "higher-last"],
+)
+def test_round36_429_newest_sse_usage(tmp_path, reset, typed, field, first, last):
+    body = b"event: message\n" + _round33_event(first) + field + _round33_event(last)
+    _assert_round33_429(tmp_path, body, reset, last, typed=typed)
+
+
 @pytest.mark.parametrize(
     "body,reset,known,cost",
     [

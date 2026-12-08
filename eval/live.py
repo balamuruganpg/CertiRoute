@@ -252,19 +252,24 @@ def _has_json_scalar_sequence(line: bytes | bytearray, *, json_follows: bool) ->
     return False
 
 
-def _closed_bracket_label_end(text: str, *, allow_unterminated_string: bool = False) -> int | None:
-    """Find the closing bracket outside quoted strings in a non-JSON field name."""
+def _closed_bracket_label_end(
+    text: str, *, start: int = 0, plain: bool = False, allow_unterminated_string: bool = False
+) -> int | None:
+    """Find the matching bracket, skipping quoted strings or requiring plain text."""
     quoted = r'"(?:[^"\\]|\\.)*"'
     if allow_unterminated_string:
         quoted += "?"
+    tokens = re.compile(r'[\[\]{}"\r\n]' if plain else r"\[|\]|" + quoted)
     depth = 0
-    for token in re.finditer(r"\[|\]|" + quoted, text):
+    for token in tokens.finditer(text, start):
         if token[0] == "[":
             depth += 1
         elif token[0] == "]":
             depth -= 1
             if depth == 0:
                 return token.end()
+        elif plain:
+            return None
     return None
 
 
@@ -279,8 +284,7 @@ _SSE_EXTENSION_FIELD = re.compile(
     r"|'(?:[^'\\\r\n]|\\[^\r\n])*'[ \t]*"
     r'|[^\[\]{},"\r\n:]+):'
 )
-# Commas are allowed only once a non-JSON bracketed name has closed.
-_SSE_BRACKET_NAME = re.compile(r'\[[^\[\]{}"\r\n:]*\]')
+_SSE_BRACKET_CONTINUATION = re.compile(r"[ \t]*(?=\[)")
 _SSE_LINE_START = re.compile(r"[\r\n]+[ \t]*")
 
 
@@ -300,15 +304,24 @@ def _sse_extension_colon(text: str, index: int, decoder: json.JSONDecoder) -> in
         return None
     end = index
     while True:
-        if label := _SSE_BRACKET_NAME.match(text, end):
-            end = label.end()
+        document = None
+        if (
+            text.startswith("[", end)
+            and (label_end := _closed_bracket_label_end(text, start=end, plain=True)) is not None
+        ):
+            end = label_end
         else:
             try:
-                _, end = decoder.raw_decode(text, end)
+                document, end = decoder.raw_decode(text, end)
             except json.JSONDecodeError:
                 return None
-        if first != "[" or text[end : end + 1] != "[":
+        gap = _SSE_BRACKET_CONTINUATION.match(text, end)
+        if first != "[" or gap is None:
             return _json_field_colon(text, index, end)
+        if gap.end() != end and _has_usage_document(document):
+            # A complete usage array separated by whitespace can precede a field.
+            return None
+        end = gap.end()
 
 
 def _has_usage_document(document: object, *, nested: bool = True) -> bool:
