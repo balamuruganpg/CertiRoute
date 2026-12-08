@@ -253,13 +253,29 @@ def _has_json_scalar_sequence(line: bytes | bytearray, *, json_follows: bool) ->
 
 
 def _closed_bracket_label_end(
-    text: str, *, start: int = 0, plain: bool = False, allow_unterminated_string: bool = False
+    text: str,
+    *,
+    start: int = 0,
+    plain: bool = False,
+    allow_unterminated_string: bool = False,
+    quoted_segment: bool = False,
 ) -> int | None:
-    """Find the matching bracket, skipping quoted strings or requiring plain text."""
+    """Find the matching bracket, skipping quoted strings or requiring plain text.
+
+    A plain name may still contain a double-quoted segment. Braces and line
+    breaks outside that segment keep the name from being treated as a label.
+    """
     quoted = r'"(?:[^"\\]|\\.)*"'
-    if allow_unterminated_string:
-        quoted += "?"
-    tokens = re.compile(r'[\[\]{}"\r\n]' if plain else r"\[|\]|" + quoted)
+    if plain and quoted_segment:
+        quoted = r'"(?:[^"\\\r\n]|\\[^\r\n])*"'
+        pattern = quoted + r'|"|[\[\]{}\r\n]'
+    elif plain:
+        pattern = r'[\[\]{}"\r\n]'
+    else:
+        if allow_unterminated_string:
+            quoted += "?"
+        pattern = r"\[|\]|" + quoted
+    tokens = re.compile(pattern)
     depth = 0
     for token in tokens.finditer(text, start):
         if token[0] == "[":
@@ -268,7 +284,7 @@ def _closed_bracket_label_end(
             depth -= 1
             if depth == 0:
                 return token.end()
-        elif plain:
+        elif plain and not (quoted_segment and len(token[0]) > 1):
             return None
     return None
 
@@ -305,10 +321,19 @@ def _sse_extension_colon(text: str, index: int, decoder: json.JSONDecoder) -> in
     end = index
     while True:
         document = None
-        if (
-            text.startswith("[", end)
-            and (label_end := _closed_bracket_label_end(text, start=end, plain=True)) is not None
-        ):
+        bracket_at = end
+        if text.startswith("[", end):
+            label_end = _closed_bracket_label_end(text, start=end, plain=True)
+            if label_end is None:
+                try:
+                    document, label_end = decoder.raw_decode(text, end)
+                except json.JSONDecodeError:
+                    # A quoted segment in an otherwise non-JSON name is still a field.
+                    label_end = _closed_bracket_label_end(
+                        text, start=end, plain=True, quoted_segment=True
+                    )
+            if label_end is None:
+                return None
             end = label_end
         else:
             try:
@@ -318,14 +343,23 @@ def _sse_extension_colon(text: str, index: int, decoder: json.JSONDecoder) -> in
         gap = _SSE_BRACKET_CONTINUATION.match(text, end)
         if first != "[" or gap is None:
             return _json_field_colon(text, index, end)
-        if gap.end() != end and _has_usage_document(document):
-            # A complete usage array separated by whitespace can precede a field.
+        if bracket_at == index and gap.end() != end and _has_usage_document(document):
+            # Whitespace after a leading usage array starts a separate field.
+            # A later usage-shaped bracket is still part of the field name.
             return None
         end = gap.end()
 
 
+def _usage_placeholder(value: object) -> bool:
+    """Null and ``{}`` carry no token usage and must not bound recovery."""
+    return value is None or value == {}
+
+
 def _has_usage_document(document: object, *, nested: bool = True) -> bool:
-    return any("usage" in payload for payload in iter_json_objects(document, nested=nested))
+    return any(
+        "usage" in payload and not _usage_placeholder(payload["usage"])
+        for payload in iter_json_objects(document, nested=nested)
+    )
 
 
 def _bound_incomplete_429(

@@ -1967,6 +1967,102 @@ def test_round36_429_newest_sse_usage(tmp_path, reset, typed, field, first, last
     _assert_round33_429(tmp_path, body, reset, last, typed=typed)
 
 
+_ROUND37_USAGE_BRACKET = b"[" + SSE_LATER_USAGE + b"]"
+_ROUND37_NAME_POSITIONS = [
+    pytest.param(b"", b"", None, id="field-only"),
+    pytest.param(SSE_LATER_USAGE + b"\n", b"", SSE_LATER_USAGE, id="after-raw-usage"),
+    pytest.param(_ROUND33_ARRAY_PREFIX, b"", SSE_LATER_USAGE, id="unfinished-array"),
+    pytest.param(b"[null,\n", _ROUND33_LOW_EVENT, SSE_LATER_USAGE, id="before-sse"),
+]
+_ROUND37_BROKEN_MIDDLE = [
+    pytest.param(b"[trace] " + _ROUND37_USAGE_BRACKET + b" [west]", id="spaced"),
+    pytest.param(b"[trace]\t" + _ROUND37_USAGE_BRACKET + b"\t[west]", id="tabbed"),
+    pytest.param(b"[trace]" + _ROUND37_USAGE_BRACKET + b" [west]", id="first-two-touching"),
+    pytest.param(b"[trace,west] " + _ROUND37_USAGE_BRACKET + b" [west]", id="comma-then-usage"),
+]
+_ROUND37_QUOTED_NAMES = [
+    pytest.param(b'[trace["west"],zone]', id="quoted-segment"),
+    pytest.param(b'["trace west",zone]', id="quoted-space"),
+]
+_ROUND37_RECOGNIZED_NAMES = [
+    pytest.param(b"[trace]" + _ROUND37_USAGE_BRACKET + b"[west]", id="three-touching"),
+    pytest.param(b"[trace] [1] [west]", id="middle-number"),
+    pytest.param(b"[trace] " + _ROUND37_USAGE_BRACKET, id="usage-bracket-last"),
+    pytest.param(b"[trace[west],zone]", id="nested-without-quotes"),
+    pytest.param(b'[[ "west" ],"zone"]', id="json-shaped"),
+]
+_ROUND37_PLACEHOLDERS = [
+    pytest.param(b'[{"usage":null}] ', id="closed-null"),
+    pytest.param(b'[{"usage":{}}] ', id="closed-empty"),
+    pytest.param(b'[{"usage":null},\n', id="open-null"),
+    pytest.param(b'{"outer":{"a":{"usage":null},\n', id="nested-null"),
+    pytest.param(b'[{"usage":{}},\n', id="open-empty"),
+    pytest.param(b'{"outer":{"a":{"usage":{}},\n', id="nested-empty"),
+]
+_ROUND37_NOTE_PREFIXES = [
+    pytest.param(b'[{"note":null}] ', id="closed"),
+    pytest.param(b'[{"note":null},\n', id="open"),
+    pytest.param(b'{"outer":{"a":{"note":null},\n', id="nested"),
+]
+
+
+def _round37_body(prefix: bytes, name: bytes, suffix: bytes) -> bytes:
+    return prefix + name + b": " + SSE_USAGE + b"\n" + suffix
+
+
+@pytest.mark.parametrize("reset", [False, True], ids=["eof", "reset"])
+@pytest.mark.parametrize("name", _ROUND37_BROKEN_MIDDLE)
+@pytest.mark.parametrize("prefix,suffix,payload", _ROUND37_NAME_POSITIONS)
+def test_round37_429_usage_shaped_middle_bracket(tmp_path, reset, name, prefix, suffix, payload):
+    _assert_round33_429(tmp_path, _round37_body(prefix, name, suffix), reset, payload)
+
+
+@pytest.mark.parametrize("reset", [False, True], ids=["eof", "reset"])
+@pytest.mark.parametrize("name", _ROUND37_QUOTED_NAMES)
+@pytest.mark.parametrize("prefix,suffix,payload", _ROUND37_NAME_POSITIONS)
+def test_round37_429_quoted_bracket_name(tmp_path, reset, name, prefix, suffix, payload):
+    _assert_round33_429(tmp_path, _round37_body(prefix, name, suffix), reset, payload)
+
+
+@pytest.mark.parametrize("reset", [False, True], ids=["eof", "reset"])
+@pytest.mark.parametrize("prefix", _ROUND37_PLACEHOLDERS)
+def test_round37_429_empty_usage_placeholder(tmp_path, reset, prefix):
+    body = _round37_body(prefix, b"[west]", _ROUND33_LOW_EVENT)
+    _assert_round33_429(tmp_path, body, reset, SSE_LATER_USAGE)
+
+
+@pytest.mark.parametrize("reset", [False, True], ids=["eof", "reset"])
+@pytest.mark.parametrize("name", _ROUND37_RECOGNIZED_NAMES)
+@pytest.mark.parametrize("prefix,suffix,payload", _ROUND37_NAME_POSITIONS)
+def test_round37_429_recognized_bracket_names(tmp_path, reset, name, prefix, suffix, payload):
+    _assert_round33_429(tmp_path, _round37_body(prefix, name, suffix), reset, payload)
+
+
+@pytest.mark.parametrize("reset", [False, True], ids=["eof", "reset"])
+@pytest.mark.parametrize(
+    "suffix",
+    [b"", _round33_event(SSE_USAGE)],
+    ids=["field", "later-higher-sse"],
+)
+def test_round37_429_raw_usage_array_before_field(tmp_path, reset, suffix):
+    body = _round37_body(b"[" + SSE_LATER_USAGE + b"] ", b"[west]", suffix)
+    _assert_round33_429(tmp_path, body, reset, SSE_LATER_USAGE)
+
+
+@pytest.mark.parametrize("reset", [False, True], ids=["eof", "reset"])
+@pytest.mark.parametrize("prefix", _ROUND37_NOTE_PREFIXES)
+def test_round37_429_note_placeholder_allows_sse(tmp_path, reset, prefix):
+    body = _round37_body(prefix, b"[west]", _ROUND33_LOW_EVENT)
+    _assert_round33_429(tmp_path, body, reset, SSE_LATER_USAGE)
+
+
+@pytest.mark.parametrize("reset", [False, True], ids=["eof", "reset"])
+@pytest.mark.parametrize("prefix", _ROUND37_PLACEHOLDERS)
+def test_round37_429_typed_sse_after_usage_placeholder(tmp_path, reset, prefix):
+    body = _round37_body(prefix, b"[west]", _ROUND33_LOW_EVENT)
+    _assert_round33_429(tmp_path, body, reset, SSE_LATER_USAGE, typed=True)
+
+
 @pytest.mark.parametrize(
     "body,reset,known,cost",
     [
