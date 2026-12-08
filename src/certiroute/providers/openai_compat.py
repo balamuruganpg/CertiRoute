@@ -173,6 +173,12 @@ def _is_html(content_type: str | None) -> bool:
     return content_type.split(";", 1)[0].strip().lower() == "text/html"
 
 
+def _is_event_stream(content_type: str | None) -> bool:
+    if not content_type:
+        return False
+    return content_type.split(";", 1)[0].strip().lower() == "text/event-stream"
+
+
 def accepts_nonstream_completion(payload: object, content_type: str | None = None) -> bool:
     """True for a text chat completion. HTML and non-text content are rejected."""
     return not _is_html(content_type) and _is_completion(payload)
@@ -207,12 +213,44 @@ def _is_stream_payload(payload: object, *, started: bool = False) -> bool:
     return True
 
 
+def _sse_lines(text: str) -> tuple[list[str], bool]:
+    """Split on CR, LF, and CRLF only.
+
+    The boolean is true when *text* ends on a line break. A trailing break does
+    not add another empty line; a blank line between breaks is kept. U+2028,
+    U+2029, and U+0085 stay inside the line.
+    """
+    lines: list[str] = []
+    start = 0
+    index = 0
+    ends_with_break = False
+    length = len(text)
+    while index < length:
+        char = text[index]
+        if char != "\n" and char != "\r":
+            index += 1
+            continue
+        lines.append(text[start:index])
+        ends_with_break = True
+        index += 1
+        if char == "\r" and index < length and text[index] == "\n":
+            index += 1
+        start = index
+    if start < length:
+        lines.append(text[start:])
+        ends_with_break = False
+    return lines, ends_with_break
+
+
 def _chunk_is_completion_start(chunk: bytes) -> bool:
     """True when the first chunk is a complete chat stream start.
 
-    Anything else — a comment, a partial token, ``[DONE]``, an error event,
-    HTML, or bytes that are not UTF-8 — is a failure. The caller raises before
-    committing downstream bytes, including when a valid document is split.
+    Anything else — a comment, a partial token, ``[DONE]`` alone, an error
+    event, HTML, or bytes that are not UTF-8 — is a failure. The caller raises
+    before committing downstream bytes, including when a valid document is
+    split. Lines end only on CR, LF, or CRLF. A pending event whose last line
+    reached one of those boundaries is finished, as an SSE parser dispatches
+    at end of file. A chunk that stops mid-line is not a complete frame.
     """
     try:
         text = chunk.decode("utf-8")
@@ -252,7 +290,8 @@ def _chunk_is_completion_start(chunk: bytes) -> bool:
         saw_payload = True
         return True
 
-    for line in stripped.splitlines():
+    lines, ended_on_break = _sse_lines(stripped)
+    for line in lines:
         if line == "":
             if not finish():
                 return False
@@ -271,8 +310,9 @@ def _chunk_is_completion_start(chunk: bytes) -> bool:
             event_name = value
         elif field == "data":
             data_lines.append(value)
-    # A chunk that ends mid-event has not shown a complete frame.
-    if open_event:
+    # A CR/LF-terminated line is complete. At the end of this buffer the missing
+    # blank line is the dispatch an SSE parser does at EOF. A mid-line ending is not.
+    if open_event and not (ended_on_break and finish()):
         return False
     return saw_payload
 
@@ -288,8 +328,9 @@ class OpenAICompatProvider:
     async def chat(self, request: dict[str, object]) -> ChatResponse:
         payload = {**request, "model": self.config.model}
         headers = {"Accept": "text/event-stream" if request.get("stream") else "application/json"}
-        if self.api_key:
-            headers["Authorization"] = f"Bearer {self.api_key}"
+        api_key = (self.api_key or "").strip()
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
         upstream_request = self.client.build_request(
             "POST",
             _chat_completions_url(self.config.base_url),
@@ -314,7 +355,7 @@ class OpenAICompatProvider:
                         status_code=status if status in (400, 422, 429) else 502,
                     )
                 if request.get("stream"):
-                    if not response.headers.get("content-type", "").startswith("text/event-stream"):
+                    if not _is_event_stream(response.headers.get("content-type")):
                         raise ProviderError("Upstream did not return an SSE stream.")
                     iterator = response.aiter_bytes()
                     # Fail upward before committing downstream headers/bytes.
@@ -342,7 +383,11 @@ class OpenAICompatProvider:
             return ProviderStream(self._replay(response, chunks, failure), response.aclose)
         except BaseException as exc:
             if response is not None:
-                await response.aclose()
+                try:
+                    await response.aclose()
+                except BaseException:
+                    # Cleanup only. A close failure must not replace the upstream error.
+                    pass
             if isinstance(exc, (httpx.TimeoutException, TimeoutError)):
                 raise ProviderError("Upstream timed out.", 504) from exc
             if isinstance(exc, (httpx.HTTPError, JSONDecodeError, UnicodeDecodeError)):
