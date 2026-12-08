@@ -1804,6 +1804,79 @@ def test_round33_429_controls(tmp_path, reset, body, typed, payload):
     _assert_round33_429(tmp_path, body, reset, payload, typed=typed)
 
 
+_ROUND35_COMMA_BRACKETS = b"[trace,west]: " + SSE_USAGE + b"\n"
+_ROUND35_COMMA_QUOTED = b"'trace,west': " + SSE_USAGE + b"\n"
+_ROUND35_CONSECUTIVE_BRACKETS = b"[1][2]: " + SSE_USAGE + b"\n"
+_ROUND35_ARRAY_BEFORE_SSE = b'{"r":[null,\n' + _ROUND35_COMMA_BRACKETS + _ROUND33_LOW_EVENT
+
+
+@pytest.mark.parametrize("reset", [False, True], ids=["eof", "reset"])
+@pytest.mark.parametrize(
+    "body,payload",
+    [
+        pytest.param(_ROUND35_COMMA_BRACKETS, None, id="comma-brackets-alone"),
+        pytest.param(
+            _ROUND33_ARRAY_PREFIX + _ROUND35_COMMA_BRACKETS,
+            SSE_LATER_USAGE,
+            id="comma-brackets-in-array",
+        ),
+        pytest.param(_ROUND35_ARRAY_BEFORE_SSE, SSE_LATER_USAGE, id="comma-brackets-before-sse"),
+        pytest.param(_ROUND35_COMMA_QUOTED, None, id="comma-quoted-alone"),
+        pytest.param(
+            _ROUND33_ARRAY_PREFIX + _ROUND35_COMMA_QUOTED,
+            SSE_LATER_USAGE,
+            id="comma-quoted-in-array",
+        ),
+        pytest.param(_ROUND35_CONSECUTIVE_BRACKETS, None, id="consecutive-brackets-alone"),
+        pytest.param(
+            b'"ready"\n' + _ROUND35_CONSECUTIVE_BRACKETS,
+            None,
+            id="consecutive-brackets-after-scalar",
+        ),
+        pytest.param(
+            SSE_LATER_USAGE + b"\n" + _ROUND35_CONSECUTIVE_BRACKETS,
+            SSE_LATER_USAGE,
+            id="consecutive-brackets-after-usage",
+        ),
+    ],
+)
+def test_round35_429_regression(tmp_path, reset, body, payload):
+    _assert_round33_429(tmp_path, body, reset, payload)
+
+
+@pytest.mark.parametrize("reset", [False, True], ids=["eof", "reset"])
+@pytest.mark.parametrize(
+    "body,typed,payload",
+    [
+        pytest.param(
+            _ROUND33_ARRAY_PREFIX + b"[trace]: " + SSE_USAGE + b"\n",
+            False,
+            SSE_LATER_USAGE,
+            id="plain-brackets-in-array",
+        ),
+        pytest.param(b"'trace': " + SSE_USAGE + b"\n", False, None, id="plain-quoted-alone"),
+        pytest.param(_ROUND35_ARRAY_BEFORE_SSE, True, SSE_LATER_USAGE, id="typed-sse-after-array"),
+        *[
+            pytest.param(
+                _round33_event(SSE_USAGE) + field + _ROUND33_LOW_EVENT,
+                typed,
+                SSE_LATER_USAGE,
+                id=f"newest-sse-{name}-{media_type}",
+            )
+            for field, name in [
+                (b"", "adjacent"),
+                (_ROUND35_COMMA_BRACKETS, "comma-brackets"),
+                (_ROUND35_COMMA_QUOTED, "comma-quoted"),
+                (_ROUND35_CONSECUTIVE_BRACKETS, "consecutive-brackets"),
+            ]
+            for typed, media_type in [(False, "untyped"), (True, "typed")]
+        ],
+    ],
+)
+def test_round35_429_controls(tmp_path, reset, body, typed, payload):
+    _assert_round33_429(tmp_path, body, reset, payload, typed=typed)
+
+
 @pytest.mark.parametrize(
     "body,reset,known,cost",
     [

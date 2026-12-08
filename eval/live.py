@@ -274,7 +274,13 @@ _OPEN_BRACKET_LABEL = re.compile(
     r"(?:[ \t]+[\w.-]+)*[ \t]*(?=:|[\r\n]|\Z)"
 )
 # A colon before any JSON member syntax can mark an extension field.
-_SSE_EXTENSION_FIELD = re.compile(r'(?:\[[^\[\]{},"\r\n:]+\]?|[^\[\]{},"\r\n:]+):')
+_SSE_EXTENSION_FIELD = re.compile(
+    r'(?:\[[^\[\]{},"\r\n:]+\]?'
+    r"|'(?:[^'\\\r\n]|\\[^\r\n])*'[ \t]*"
+    r'|[^\[\]{},"\r\n:]+):'
+)
+# Commas are allowed only once a non-JSON bracketed name has closed.
+_SSE_BRACKET_NAME = re.compile(r'\[[^\[\]{}"\r\n:]*\]')
 _SSE_LINE_START = re.compile(r"[\r\n]+[ \t]*")
 
 
@@ -289,13 +295,20 @@ def _json_field_colon(text: str, start: int, end: int) -> int | None:
 def _sse_extension_colon(text: str, index: int, decoder: json.JSONDecoder) -> int | None:
     if field := _SSE_EXTENSION_FIELD.match(text, index):
         return field.end() - 1
-    if text[index : index + 1] not in ('"', "[", "{"):
+    first = text[index : index + 1]
+    if first not in ('"', "[", "{"):
         return None
-    try:
-        _, end = decoder.raw_decode(text, index)
-    except json.JSONDecodeError:
-        return None
-    return _json_field_colon(text, index, end)
+    end = index
+    while True:
+        if label := _SSE_BRACKET_NAME.match(text, end):
+            end = label.end()
+        else:
+            try:
+                _, end = decoder.raw_decode(text, end)
+            except json.JSONDecodeError:
+                return None
+        if first != "[" or text[end : end + 1] != "[":
+            return _json_field_colon(text, index, end)
 
 
 def _has_usage_document(document: object, *, nested: bool = True) -> bool:
@@ -336,7 +349,7 @@ def _classify_429_prefix(text: str, *, framed: bool) -> bool | str | None:
     adjacent = False
     sse: bool | None = None
     while index < len(text):
-        if not adjacent and _SSE_EXTENSION_FIELD.match(text, index):
+        if not adjacent and _sse_extension_colon(text, index, decoder) is not None:
             return text[:index] if has_usage else True
         try:
             value, end = decoder.raw_decode(text, index)
@@ -400,8 +413,6 @@ def _classify_429_prefix(text: str, *, framed: bool) -> bool | str | None:
             ):
                 return False
             return sse
-        if not adjacent and _json_field_colon(text, index, end) is not None:
-            return text[:index] if has_usage else True
         load_response_json(text[index:end])
         has_usage = has_usage or _has_usage_document(value)
         if end == len(text):
