@@ -20,10 +20,16 @@ def certified_lambda(
 ) -> float:
     """Threshold used to certify cheap routing.
 
-    With a strict score > lambda rule, failures scored at zero or flushed into
-    the subnormal range never enter the selected set. If no normalized score
-    had positive regret, or the chosen threshold itself is subnormal, the risk
-    does not support cheap routing. Use the always-strong policy.
+    Returns the ``crc_lambda`` value, with two always-strong replacements. A
+    subnormal raw threshold becomes ``1``. Exact ``0`` is kept when a normalized
+    score (at least ``sys.float_info.min``) has positive regret, because epsilon
+    accepts that risk; otherwise exact ``0`` becomes ``1``.
+    ``CalibrationArtifact.threshold`` clamps a stored subnormal to ``1`` and
+    leaves a stored exact zero unchanged.
+
+    Selection is strict ``score > threshold``. A subnormal score above a
+    returned threshold of ``0`` is selected. An exact score of ``0`` does not
+    clear a threshold of ``0``.
     """
     threshold = crc_lambda(scores, regrets, eps, B)
     material_failure = any(

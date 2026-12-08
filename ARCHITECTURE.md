@@ -76,7 +76,7 @@ Practical consequence: with `B = 1`, a meaningful (non-trivial) λ̂ needs rough
 
 - **Marginal, in expectation**: average regret across traffic that resembles the calibration distribution is ≤ ε. It does **not** bound the regret of any individual prompt, nor of a specific subgroup.
 - **Relative to a quality metric**: if `q` is a judge, the guarantee is about judged quality. Judge error is a stated limitation, not hidden.
-- **Conditional on exchangeability**: if live traffic drifts away from the calibration distribution, the guarantee can fail. The system therefore ships a drift monitor, an audit sampler and a recalibration path (§6, §7).
+- **Conditional on exchangeability**: if live traffic drifts away from the calibration distribution, the guarantee can fail. The gateway does not sample audits or fail safe on drift (§5.6, §5.7). Offline studies can recalibrate on a fresh labeled sample. `score_shift` is a DKW score alert and not a risk certificate. Continuous production monitoring and automatic activation remain unvalidated.
 - **Bound to a tuple**: `(router version, cheap model id, strong model id, quality metric, ε)`. Changing any element invalidates the artifact. The gateway refuses to load a mismatched artifact.
 
 An optional high-probability variant (Learn-then-Test / Hoeffding–Bentkus style upper confidence bound, `P(R(λ̂) ≤ ε) ≥ 1 − δ`) is a **(stretch)** comparison.
@@ -147,9 +147,11 @@ sequenceDiagram
     end
 ```
 
+The optional audit sample in that diagram is not implemented. `audit.sample_rate` has no reader (§5.6).
+
 ### Key properties of the request path
 
-- **Pre-generation routing.** The decision uses only the prompt (and cheap features), so streaming works unchanged: the first byte comes from the chosen model, with no buffering. Post-generation cascades (generate cheap → check → escalate) conflict with streaming and add latency, so they are a **(stretch)**.
+- **Pre-generation routing.** The decision uses only the prompt (and cheap features). The provider buffers the upstream stream in `_collect_stream` before the gateway returns any byte, so a cheap tool call that arrives after the first text frame falls back to strong with no cheap byte delivered. Post-generation cascades (generate cheap → check → escalate) conflict with streaming and add latency, so they are a **(stretch)**.
 - **Fail-safe direction.** Any internal failure (router error, missing/stale artifact, scope-guard doubt) routes to the **strong** model. Failure never silently makes the system *cheaper*.
 - **Fallback only upward.** If the cheap provider errors before the first token, retry on strong (guarantee-preserving). If the strong provider is down, falling back to cheap is allowed only when the client sends `x-certiroute-allow-downgrade: true`; those responses are tagged `degraded` and excluded from the guarantee.
 - **Mid-stream failure** cannot be re-routed; emit an SSE error event, log it, and count it in availability metrics.
@@ -219,6 +221,8 @@ The loader checks at startup: schema valid, `models` match gateway config, route
 
 ### 5.6 Audit sampler and quality scoring (MVP)
 
+**Not implemented in the gateway.** `audit.sample_rate` defaults to 0.02 and has no reader, so no audit is drawn on in-scope traffic. The audit-rate sweep in `EVALUATION.md` is incomplete, and `README.md` records continuous production monitoring as unvalidated. The notes below are the design, not running behavior.
+
 Ground truth rarely exists in production. We make the compromise explicit:
 
 - With probability `p` (default 1–3%, set by budget), a request is **audited**. The audit is drawn **uniformly over all in-scope requests regardless of the routing decision**. Auditing only cheap-routed traffic would bias the risk estimate, because regret for escalated requests is defined as 0 at that λ but needed for other λ values when recalibrating.
@@ -228,6 +232,8 @@ Ground truth rarely exists in production. We make the compromise explicit:
 - Audit rows feed (a) the live risk estimate and (b) fresh calibration data.
 
 ### 5.7 Telemetry, storage and monitor (MVP → stretch)
+
+**Not implemented in the gateway.** `safety.fail_open_to` is a config field with no reader; a drift breach does not fail safe or retarget traffic. The offline detector `score_shift` (`src/certiroute/monitor/drift.py`) compares score distributions with a finite-horizon DKW bound. The gateway does not call it, and the detector is not a risk certificate. The notes below are the design, not running behavior.
 
 - Structured JSON logs (`structlog`) with a request id. **Prompt text is not stored by default**; only a hash and token counts. Full-text logging is opt-in per environment, and audit rows store text only when enabled.
 - Metrics (Prometheus): request count by tier/scope/status, escalation rate, router latency histogram, TTFT and total latency by tier, token and estimated cost counters, audit count, rolling audited regret, drift statistics.

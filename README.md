@@ -14,7 +14,7 @@ quality/cost tradeoffs inspectable.
 
 | Evidence | Cost finding | Quality / risk finding |
 |---|---|---|
-| **3 offline benchmarks** · 3,188 frozen pairs | **32.77% estimated savings** | **4.769% mean regret** at a 5% target |
+| **3 offline benchmarks** · 3,188 frozen pairs | **29.35% estimated savings** | **4.332% mean regret** at a 5% target |
 | **Live Groq + xAI** · 100 held-out prompts | **15.96% recorded savings** | **12.12% regret: target missed** |
 | **Length-shift replay** · 1,000 draws | Audit cost reported separately | **20.215% → 4.799%** regret after recalibration |
 
@@ -62,10 +62,12 @@ marginal expected regret under exchangeability, not correctness of every answer.
 
 | Benchmark | Frozen pairs | CertiRoute quality | Mean regret | Estimated savings |
 |---|---:|---:|---:|---:|
-| GSM8K · math | 1,319 | 83.92% | 4.728% | 21.27% |
-| ARC-Challenge · science QA | 1,470 | 90.74% | **5.030%** | 41.78% |
-| MBPP · executable Python | 399 | 81.81% | 4.549% | 75.93% |
-| **Equal-task portfolio** | **3,188** | **85.49%** | **4.769%** | **32.77%** |
+| GSM8K · math | 1,319 | 83.79% | 4.709% | 20.95% |
+| ARC-Challenge · science QA | 1,470 | 90.94% | 4.823% | 40.48% |
+| MBPP · executable Python | 399 | 81.66% | 3.463% | 59.64% |
+| **Equal-task portfolio** | **3,188** | **85.47%** | **4.332%** | **29.35%** |
+
+These CertiRoute cells use `certified_lambda` plus the zero-regret collision map.
 
 **1,000 calibration/test draws per task.** Three duplicate MBPP records are removed
 before splitting. Code is scored with isolated containerized base tests; ARC labels
@@ -73,7 +75,6 @@ come from RouterBench. Costs use historical rates and estimated tokens. Separate
 artifacts per task, with a different cheap coding model: this is a task-specific
 portfolio, not one globally calibrated router.
 
-ARC's mean slightly exceeds 5%; its adjusted interval does not reject the target.
 Non-rejection is not proof of validity.
 
 [All baselines and metrics](results/multibench-v1/REPORT.md) ·

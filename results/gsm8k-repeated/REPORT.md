@@ -8,13 +8,14 @@ Real cached outputs; estimated tokens and historical modeled costs; zero API cal
 
 CI is Bonferroni-adjusted Monte Carlo uncertainty for mean regret, conditional on the pool.
 Non-rejection follows EVALUATION.md; it is not evidence of deployment safety.
+CertiRoute uses `certified_lambda` and the zero-regret collision map. Random-score CRC uses `certified_lambda` with strict score > threshold and does not apply that map.
 
 | Policy | Epsilon | Mean regret | Adjusted CI | Splits > epsilon | Accuracy | Savings | Strong fraction | Non-rejection |
 |---|---:|---:|---|---:|---:|---:|---:|---|
-| CertiRoute | 0.01 | 0.00951 | [0.00894, 0.01008] | 42.4% | 85.90% | 4.32% | 95.12% | True |
-| CertiRoute | 0.02 | 0.01859 | [0.01780, 0.01939] | 39.2% | 85.53% | 7.57% | 91.61% | True |
-| CertiRoute | 0.05 | 0.04881 | [0.04752, 0.05011] | 42.5% | 83.86% | 21.69% | 76.40% | True |
-| CertiRoute | 0.1 | 0.09722 | [0.09543, 0.09902] | 42.7% | 80.15% | 38.22% | 58.78% | True |
+| CertiRoute | 0.01 | 0.00951 | [0.00894, 0.01008] | 42.4% | 85.84% | 4.23% | 95.23% | True |
+| CertiRoute | 0.02 | 0.01859 | [0.01780, 0.01939] | 39.2% | 85.44% | 7.42% | 91.80% | True |
+| CertiRoute | 0.05 | 0.04850 | [0.04724, 0.04977] | 42.5% | 83.71% | 21.27% | 76.89% | True |
+| CertiRoute | 0.1 | 0.09638 | [0.09459, 0.09816] | 40.9% | 79.82% | 37.08% | 60.02% | True |
 | random-score-CRC | 0.01 | 0.00952 | [0.00894, 0.01011] | 43.2% | 85.21% | 3.79% | 96.16% | True |
 | random-score-CRC | 0.02 | 0.01900 | [0.01818, 0.01982] | 39.2% | 84.59% | 6.84% | 93.03% | True |
 | random-score-CRC | 0.05 | 0.04916 | [0.04792, 0.05040] | 42.5% | 82.44% | 16.78% | 83.00% | True |
@@ -44,10 +45,10 @@ Positive advantage means greater savings for the learned router on paired partit
 
 | Epsilon | Savings advantage (percentage points) | Adjusted paired CI (pp) |
 |---|---:|---|
-| 0.01 | 0.532 | [0.366, 0.697] |
-| 0.02 | 0.732 | [0.480, 0.984] |
-| 0.05 | 4.910 | [4.523, 5.297] |
-| 0.1 | 5.735 | [5.296, 6.175] |
+| 0.01 | 0.439 | [0.275, 0.602] |
+| 0.02 | 0.578 | [0.327, 0.828] |
+| 0.05 | 4.485 | [4.106, 4.864] |
+| 0.1 | 4.596 | [4.157, 5.036] |
 
 ## Provenance and interpretation
 
