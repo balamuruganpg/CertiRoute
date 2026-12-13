@@ -141,11 +141,15 @@ def _comment_carries_tool_call(line: str) -> bool:
     return _contains_tool_call(payload)
 
 
+def _valid_finish_reason(reason: object) -> bool:
+    return reason is None or (isinstance(reason, str) and reason not in _TOOL_FINISH_REASONS)
+
+
 def _message_text(choice: object) -> bool:
     """True for an assistant text message. Tool calls are not text completions."""
     if not isinstance(choice, dict) or choice.get("error") is not None:
         return False
-    if choice.get("finish_reason") in _TOOL_FINISH_REASONS:
+    if not _valid_finish_reason(choice.get("finish_reason")):
         return False
     message = choice.get("message")
     if not isinstance(message, dict) or message.keys() - _MESSAGE_KEYS:
@@ -196,13 +200,14 @@ def _is_stream_payload(payload: object, *, started: bool = False) -> bool:
     for choice in choices:
         if not isinstance(choice, dict) or choice.get("error") is not None:
             return False
-        if choice.get("finish_reason") in _TOOL_FINISH_REASONS:
+        finish_reason = choice.get("finish_reason")
+        if not _valid_finish_reason(finish_reason):
             return False
         if "delta" in choice:
             delta = choice["delta"]
             if not isinstance(delta, dict) or delta.keys() - {"role", "content"}:
                 return False
-            if not delta and not (started and choice.get("finish_reason") in _TEXT_FINISH_REASONS):
+            if not delta and not (started and finish_reason in _TEXT_FINISH_REASONS):
                 return False
             if "role" in delta and delta["role"] != "assistant":
                 return False
@@ -257,14 +262,8 @@ def _chunk_is_completion_start(chunk: bytes) -> bool:
     except UnicodeDecodeError:
         return False
     stripped = text.lstrip("\ufeff \t\r\n")
-    if not stripped:
+    if not stripped or stripped.startswith(("{", "[")):
         return False
-    if stripped[0] in "{[":
-        try:
-            payload = load_response_json(stripped)
-        except JSONDecodeError:
-            return False
-        return _is_stream_payload(payload)
 
     data_lines: list[str] = []
     event_name = ""

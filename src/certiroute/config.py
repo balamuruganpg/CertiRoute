@@ -62,9 +62,9 @@ class Settings(BaseSettings):
 
     @field_validator("allow_insecure_local_key", mode="before")
     @classmethod
-    def blank_opt_in_is_false(cls, value: object) -> object:
-        if isinstance(value, str) and not value.strip():
-            return False
+    def parse_local_key_opt_in(cls, value: object) -> object:
+        if isinstance(value, str):
+            return value == "1"
         return value
 
     def resolved_api_key(self) -> SecretStr | None:

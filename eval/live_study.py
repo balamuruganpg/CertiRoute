@@ -329,7 +329,11 @@ async def study(
                         retries=0 if pilot_requests else 3,
                     )
                 if not observation["ok"] or not observation["cost_known"]:
-                    raise AcquisitionError(tier, observation["status"], observation["cost_known"])
+                    status = observation["status"]
+                    if status is None:
+                        # A failed body read can still leave HTTP headers on the attempt.
+                        status = observation["attempts"][-1].get("http_status")
+                    raise AcquisitionError(tier, status, observation["cost_known"])
                 qualities[tier] = float(last_integer(observation["output"]) == row.expected)
                 observation["quality"] = qualities[tier]
             collected.append(

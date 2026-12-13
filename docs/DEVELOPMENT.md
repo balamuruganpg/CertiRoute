@@ -47,9 +47,9 @@ Edit `configs/gateway.yaml`:
   published string is rejected. Gateway credentials are never forwarded
   upstream.
 - A trusted local process may instead set `CERTIROUTE_ALLOW_INSECURE_LOCAL_KEY=1`
-  and leave `CERTIROUTE_API_KEY` unset. The gateway then accepts bearer
-  `certiroute-local` and writes a warning to the log. Do not enable that flag
-  on a shared or exposed host.
+  and leave `CERTIROUTE_API_KEY` unset. The environment value must be exactly
+  `1`. The gateway then accepts bearer `certiroute-local` and logs a warning.
+  Do not enable that flag on a shared or exposed host.
 - Choose models supporting the configured chat generation parameters:
   temperature 0, max_tokens 256 and top_p 1 by default. No model IDs/prices are
   assumed or recommended by the implementation.
@@ -81,11 +81,13 @@ Invoke-RestMethod -Uri http://127.0.0.1:8080/v1/chat/completions -Method Post -C
 This contacts the configured upstream and can incur provider costs. The gateway
 replaces the alias with the selected tier's model ID and returns a validated text
 completion, including any model ID and usage provided by the upstream. Both tiers
-reject tool-call responses. Provider errors are sanitized.
+reject tool-call responses and malformed `finish_reason` values. A finish
+reason may be a string, null or absent. Provider errors are sanitized.
 
-With `stream: true`, the first upstream SSE chunk must validate on its own. An
-initial JSON frame split across chunks or a standalone initial `: keep-alive`
-chunk fails validation. A keep-alive comment alongside a complete text event in
+With `stream: true`, the first upstream SSE chunk must contain a framed text
+event. Bare JSON with an SSE content type, an initial event split across
+chunks and a standalone initial `: keep-alive` chunk fail validation. A
+keep-alive comment alongside a complete text event in
 that first chunk is accepted. The adapter then collects and validates the rest of
 the upstream stream before sending downstream headers and replaying the bytes.
 An invalid cheap stream can fall back before any response is sent. If a timeout

@@ -1,5 +1,20 @@
 # Changelog
 
+## Round 42
+
+- The published local bearer requires the literal environment value `1` and an
+  unset API key.
+- CRC compares positive corrected regret exactly at the supplied epsilon,
+  preserving equality and the existing zero-regret float floor.
+- Non-string, non-null `finish_reason` values fail completion validation.
+  Streaming responses require a framed text event in the first chunk. Invalid
+  cheap responses trigger the regular strong fallback.
+- Metering recovers complete JSON usage before an invalid UTF-8 tail, including
+  after a read reset.
+- A recovery entry can raise a settled journal charge. The first actual
+  settlement ends the exception that permits a later charge reduction.
+- Acquisition diagnostics use a status received before a body read fails.
+
 ## Round 7
 
 Budget journal replay skips JSON objects with a missing or unrecognized `event`,

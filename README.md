@@ -243,15 +243,20 @@ Those functions call the `sum`, `len`, `json.dumps`, `hashlib.sha256`, and
 hex-reader objects captured when the process loaded them, so assigning those
 names afterward does not change a feature vector or a collision lookup. Replacing
 the code object's names or those captured callables fails the certificate.
-A subnormal CRC threshold does not certify cheap routing. Cheap responses that
-carry tool calls fall back before any client byte, including a tool call beside
-a text delta or message and a tool call that arrives after the first text frame.
+The local development bearer requires the literal environment value
+`CERTIROUTE_ALLOW_INSECURE_LOCAL_KEY=1` and an unset API key. CRC accepts exact
+equality with epsilon. A subnormal CRC threshold does not certify cheap routing.
+Cheap responses with malformed finish reasons or tool calls fall back before
+any client byte, including a tool call beside text or after the first text
+frame. A streaming response needs a framed text event in its first chunk.
 The study ledger settles a reserve that is still open after a restart at the
-reserved amount. A later line cannot lower a charge that was settled for real;
-an orphan-recovery line can still be replaced by the actual cost. A non-numeric
-`usd` does not make the file unreadable. A torn final journal line
+reserved amount. The first actual settlement can replace that provisional
+charge. After an actual settlement, a later line can only raise the charge,
+including a later recovery entry. A non-numeric `usd` does not make the file
+unreadable. A torn final journal line
 is quarantined beside the file so the intact prefix still loads. The meter
-settles any priceable usage received before a timeout, cancellation or reset.
+settles any priceable usage received before a timeout, cancellation or reset,
+including complete JSON usage before an invalid UTF-8 tail.
 Otherwise, interrupted reads and successful responses with missing usage keep
 the reservation, except that a 429 read to clean EOF or a complete 429 refusal
 followed by a read reset settles at zero when usage is unpriceable. A complete

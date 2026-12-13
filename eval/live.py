@@ -762,11 +762,14 @@ def _record_response(
         documents: list[object] = [payload]
     else:
         try:
-            # Decode the complete UTF-8 prefix when the read ends mid-character.
             if isinstance(classification, str):
                 text = classification
             else:
-                text, _ = utf_8_decode(received, "strict", False)
+                # Keep complete documents before either a partial or an invalid byte.
+                try:
+                    text, _ = utf_8_decode(received, "strict", False)
+                except UnicodeDecodeError as exc:
+                    text = received[: exc.start].decode("utf-8")
             documents = iter_json_documents(text)
         except (ValueError, RecursionError):
             return complete
@@ -959,12 +962,12 @@ class Budget:
     def _note_settle(self, ident: str, usd: float, event: dict[str, Any]) -> None:
         """Apply the first settlement. Do not let a later object lower it.
 
-        The exception is an orphan-recovery line: the process that still held
-        the reservation may append the actual cost afterward, and that cost
-        can be lower than the hold, including zero.
+        An orphan recovery is provisional until the first actual settlement,
+        which can be lower than the hold, including zero.
         """
         previous = self._settle_event.get(ident)
-        if previous is None or (_is_orphan_recovery(previous) and not _is_orphan_recovery(event)):
+        recovery = _is_orphan_recovery(event)
+        if previous is None or (_is_orphan_recovery(previous) and not recovery):
             hold = float(self._reserve_metadata[ident]["usd"])
             self.halted = self.halted or usd > hold
             self.settled.add(ident)
@@ -973,7 +976,10 @@ class Budget:
         else:
             return
         self.entries[ident] = usd
-        self._settle_event[ident] = event
+        # A later recovery can raise the charge. Keep the actual settlement
+        # as the replay marker once one has been applied.
+        if previous is None or not recovery:
+            self._settle_event[ident] = event
 
     def _settle_orphans(self) -> None:
         """Close crash leftovers at the reserved amount. Do not drop the hold."""

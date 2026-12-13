@@ -56,24 +56,12 @@ R̂_n(λ) = (1/n) · Σ_i  regret_i · 1{ s_i > λ }
 
 Guarantee (Angelopoulos et al., *Conformal Risk Control*): if a fresh test point is exchangeable with the calibration points, `E[L_{n+1}(λ̂)] ≤ ε`. The expectation is over the calibration sample and the test point.
 
-Reference implementation sketch (to be validated by the property tests in §10):
-
-```python
-import numpy as np
-
-def crc_lambda(scores, regrets, eps, B=1.0):
-    s = np.asarray(scores, dtype=float)
-    r = np.asarray(regrets, dtype=float)
-    n = len(s)
-    order = np.argsort(s)
-    s, r = s[order], r[order]
-    tail = np.concatenate([np.cumsum(r[::-1])[::-1], [0.0]])   # tail[k] = sum(r[k:])
-    cands = np.concatenate([[0.0], np.unique(s), [1.0]])        # sorted candidate lambdas
-    idx = np.searchsorted(s, cands, side="right")               # first index with s > lambda
-    risk = tail[idx] / n
-    ok = (n / (n + 1)) * risk + B / (n + 1) <= eps
-    return float(cands[ok.argmax()]) if ok.any() else 1.0       # empty set -> always strong
-```
+The implementation compares the sum of selected positive regrets with
+`(n + 1) * epsilon - B` using the exact values of the supplied floats. Equality
+is feasible. With zero selected regret, the floor is the float value of
+`B / (n + 1)`. Positive losses are added in descending score order. If adding
+a loss first crosses the bound, that score is the threshold. The strict
+`score > threshold` rule excludes every row tied at that score.
 
 Practical consequence: with `B = 1`, a meaningful (non-trivial) λ̂ needs roughly `n ≥ B/ε − 1` calibration points (e.g. ε = 0.01 needs ≳ 100; we will use ≥ 1,000 anyway for stable λ̂).
 
@@ -183,7 +171,7 @@ validates response shape and rejects completions with tool calls.
 
 ### 5.3 Provider layer (MVP)
 
-- `Provider.chat` asynchronously returns a validated response dict or a `ProviderStream` with an async byte iterator (`chunks`) and async `close`. Provider errors are normalized to `ProviderError`.
+- `Provider.chat` asynchronously returns a validated response dict or a `ProviderStream` with an async byte iterator (`chunks`) and async `close`. Provider errors are normalized to `ProviderError`, including malformed `finish_reason` values and streaming responses whose first chunk lacks a framed text event.
 - Both tiers use `OpenAICompatProvider` and share a pooled `httpx.AsyncClient` with default HTTPX protocol settings and redirects disabled.
 - Each attempt has configurable connect and read timeouts plus an absolute deadline. The gateway uses one attempt per tier on the fallback path. Same-provider retries, backoff and circuit breakers remain planned.
 - The live study meters provider calls with its study configuration and budget journal. Offline replay uses the configured pricing scenarios. The standalone gateway forwards supported usage metadata and leaves cost settlement to the evaluation tools.

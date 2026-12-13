@@ -163,11 +163,15 @@ This is one descriptive calibration draw, not a replacement for repeated CRC val
 directories. Each request reserves a conservative token/price bound **before sending**;
 each reservation and settlement is flushed to disk. Opening the journal settles any
 reserve that has no settle, at that reserved amount, and marks the line
-`recovered: unsettled_reservation`. A torn final line is copied to
+`recovered: unsettled_reservation`. The first actual settlement can replace a
+provisional recovery charge. Once an actual settlement exists, later rows can
+raise the charge, including later recovery rows. A torn final line is copied to
 `build/live-budget.jsonl.quarantine` and the intact prefix is what reloads; a damaged
 line that is followed by a valid entry still refuses to load. The meter prices
 complete usage received before an interruption, including usage in a complete SSE
-event or JSON object. It checks candidate payloads newest first until one can be priced.
+event or JSON object. An invalid UTF-8 tail leaves complete JSON documents in
+the valid prefix available for settlement. The meter checks candidate payloads
+newest first until one can be priced.
 A 429 read to clean EOF settles at zero when there is no priceable usage, even if the
 body is malformed. A complete 429 refusal followed by a read reset also settles at
 zero without priceable usage. A truncated 429 followed by a reset stays a transport
@@ -216,8 +220,9 @@ account's [limits](https://console.groq.com/settings/limits). Slower pacing help
 limits but cannot remove a daily quota. See [Groq's rate-limit documentation](https://console.groq.com/docs/rate-limits).
 Numeric `Retry-After` is recorded; raw response headers and error bodies are not logged.
 Acquisition failures display the provider and HTTP status, without raw error bodies or
-credentials. HTTP 402 means to check provider credits and key spending limits before
-retrying. A missing HTTP status means no response was received. Fix the cause first,
+credentials. They use the status from the response headers even if reading the body
+fails. HTTP 402 means to check provider credits and key spending limits before
+retrying. A missing HTTP status means no response headers were received. Fix the cause first,
 then resume eligible acquisition using the original output folder and budget journal.
 
 ## Limits

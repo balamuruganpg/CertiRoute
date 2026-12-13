@@ -1,9 +1,9 @@
 """Finite-sample CRC for bounded regret and the strict score > lambda policy."""
 
 import sys
-from bisect import bisect_right
 from collections.abc import Sequence
-from math import fsum, isfinite
+from fractions import Fraction
+from math import isfinite
 
 
 def _normalized_positive(value: float) -> bool:
@@ -49,8 +49,10 @@ def crc_lambda(
     """Return the smallest feasible threshold, or the zero-loss threshold 1.
 
     Corrected risk = (sum(regrets with score > lambda) + B)/(n+1).
-    Binary search over unique scores handles ties together (right continuity).
-    Empty/invalid data is an error, not a fabricated calibration artifact.
+    Positive regret is compared exactly using the supplied float values. The
+    zero-regret floor keeps the float value of B/(n+1). Equal scores are
+    excluded together at their threshold because selection is strict.
+    Empty or invalid data raises ValueError.
     """
     if not isfinite(B) or B <= 0 or not isfinite(eps) or not 0 <= eps <= B:
         raise ValueError("Require finite B > 0 and epsilon in [0, B].")
@@ -60,17 +62,23 @@ def crc_lambda(
         raise ValueError("Scores must be finite and in [0, 1].")
     if any(not isfinite(r) or not 0 <= r <= B for r in regrets):
         raise ValueError("Regrets must be finite and in [0, B].")
-    pairs = sorted(zip(scores, regrets, strict=True))
-    ordered_scores = [s for s, _ in pairs]
-    ordered_regrets = [r for _, r in pairs]
-    candidates = sorted({0.0, 1.0, *scores})
-    lo, hi = 0, len(candidates)
-    while lo < hi:
-        mid = (lo + hi) // 2
-        start = bisect_right(ordered_scores, candidates[mid])
-        corrected_risk = (fsum(ordered_regrets[start:]) + B) / (len(scores) + 1)
-        if corrected_risk <= eps:
-            hi = mid
-        else:
-            lo = mid + 1
-    return float(candidates[lo]) if lo < len(candidates) else 1.0
+    count = len(scores) + 1
+    bound = Fraction(B)
+    if eps < float(bound / count):
+        return 1.0
+    regret_budget = Fraction(eps) * count - bound
+    losses = sorted(
+        (
+            (score, regret)
+            for score, regret in zip(scores, regrets, strict=True)
+            if score > 0 and regret > 0
+        ),
+        reverse=True,
+    )
+    total_regret = Fraction(0)
+    for score, regret in losses:
+        total_regret += Fraction(regret)
+        if total_regret > regret_budget:
+            # Lowering the cutoff past this score admits all losses at this score.
+            return float(score)
+    return 0.0
