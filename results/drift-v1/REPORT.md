@@ -5,4 +5,4 @@
 | long-to-short | 100.0% | 0.0% | 20.215% | 4.799% |
 | short-to-long | 100.0% | 0.1% | 0.039% | 4.874% |
 
-Target: 5%. An alert is evaluated after 100 requests; acquire 100 further paired audits while serving strong, then evaluate on 100 disjoint target requests. All splits, costs, detector-policy outcomes and adjusted intervals are saved. See docs/DRIFT.md; a missed alert does not trigger recalibration.
+The target is 5%. The replay checks for an alert after 100 requests. On an alert, it serves strong while acquiring 100 further paired audits, then evaluates on 100 disjoint target requests. The saved split files list IDs for draw zero in each direction. A rerun produces per-draw logs with metrics, costs, detector-policy outcomes and partition checksums. The seeded loop reconstructs every partition from the input pool. Aggregate results include adjusted intervals. See the [drift guide](../../docs/DRIFT.md).

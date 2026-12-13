@@ -17,6 +17,10 @@ Individual commands:
 - python -m eval.calibrate: calibrate the loaded learned predictor on calibration data.
 - python -m eval.offline: fit, calibrate, compare and report all policies locally.
 
-Synthetic outputs/token counts/prices do not establish real-provider quality
-or savings. Real collection, the G1 guarantee suite, shift experiments, broader
-baselines and plotting remain planned in EVALUATION.md.
+The fixture uses simulated outputs, token counts and prices. The implemented
+studies include a [G1 repeated GSM8K replay](../docs/GSM8K_REPEATED.md),
+[multi-benchmark baselines and plots](../docs/MULTIBENCH.md),
+[length-shift experiments](../docs/GSM8K_SHIFT.md), a [drift replay](../docs/DRIFT.md),
+and a [metered live collection](../docs/LIVE_MEASUREMENT.md) with a verified
+snapshot. [EVALUATION.md](../EVALUATION.md) tracks the larger guarantee study and
+remaining experiments.

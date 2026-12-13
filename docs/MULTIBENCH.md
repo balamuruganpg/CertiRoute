@@ -1,9 +1,11 @@
 # Multi-benchmark evidence
 
 The version-one expansion evaluates **GSM8K, ARC-Challenge and MBPP** with the
-existing seven-feature logistic router and bounded-regret CRC. It adds evidence,
-not a new routing algorithm. Results: [saved report](../results/multibench-v1/REPORT.md)
-and [machine-readable metrics](../results/multibench-v1/results.json).
+seven-feature logistic router and bounded-regret CRC. The
+[replay report](../results/multibench-v1/REPORT.md) shows the current policy on the
+frozen v1 inputs. The [archived v1 JSON](../results/multibench-v1/results.json)
+contains the earlier policy's metrics and its CertiRoute rows no longer reproduce
+with the current code. The commands below generate current metrics and a figure.
 
 ## Sources and scoring
 
@@ -62,7 +64,9 @@ the container digest, worker hash and unscored dataset hash. See
   half calibrates and the rest tests. No calibration or test label trains the router.
 - Calibration/test sizes: GSM8K 396/396; ARC 441/441; MBPP 119/120.
 - Compare cheap-only, strong-only, fixed threshold 0.5, five analytically integrated
-  random mixtures, random-ranking CRC, and learned CRC. Strict `score > threshold`.
+  random mixtures, random-ranking CRC, and learned CRC. Both CRC policies use
+  `certified_lambda` and strict `score > threshold`. Learned CRC also applies
+  the zero-regret collision check.
 - Save all scores, weights, first-draw calibration artifacts and split IDs. Verify
   first-draw artifact thresholds and gateway routing decisions against offline evaluation.
 - Report conditional Monte Carlo intervals over whole partitions. The headline CRC
@@ -78,9 +82,10 @@ Mixtral family. Do not interchange their calibration artifacts.
 
 ## Findings at 5%
 
-The portfolio has 85.49% quality, 4.769% regret and 32.77% estimated savings versus
-its always-strong portfolio. ARC's 5.030% mean is slightly above target, with an
-adjusted interval approximately [4.893%, 5.168%]; report this as non-rejection.
+The current replay gives the equal-task portfolio 85.47% quality, 4.332% mean
+regret and 29.35% estimated savings versus its always-strong portfolio. ARC's
+mean regret is 4.823% at the 5% target, with a 16-comparison adjusted interval of
+[4.692%, 4.955%].
 MBPP's cheap model outperforms the strong model in aggregate on this fixed training
 split/pool. Clipped regret still counts cases where only the strong answer passes;
 quality differences are not a substitute for that loss.

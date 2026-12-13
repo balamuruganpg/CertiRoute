@@ -36,9 +36,10 @@ Edit `configs/gateway.yaml`:
   roots ending in `/v1` (not `/chat/completions`).
 - Set the exact cheap and strong model IDs. Both tiers may use the same provider
   endpoint or different OpenAI-compatible providers/local servers.
-- Set `CHEAP_API_KEY` and `STRONG_API_KEY` in .env. The adapter resolves each
-  configured `api_key_env` name; process environment wins over .env. Blank keys
-  omit Authorization, useful for local servers.
+- With the bundled config, set `CHEAP_API_KEY` (Groq) and `XAI_API_KEY` (xAI) in
+  `.env`. For custom providers, use the exact `api_key_env` name for each tier.
+  Process environment wins over `.env`. Blank keys omit Authorization, which is
+  useful for local servers.
 - Set `CERTIROUTE_API_KEY` to a secret you choose. The gateway ships no usable
   default bearer. If that variable is unset or blank, `GET /v1/models` and
   `POST /v1/chat/completions` reject every credential, including the old
@@ -78,14 +79,18 @@ Invoke-RestMethod -Uri http://127.0.0.1:8080/v1/chat/completions -Method Post -C
 ```
 
 This contacts the configured upstream and can incur provider costs. The gateway
-replaces the alias with that tier's model ID and returns the upstream completion,
-including its choices, model ID and usage. It does not manufacture an answer.
-Provider HTTP/connection/timeout errors return sanitized error responses.
+replaces the alias with the selected tier's model ID and returns a validated text
+completion, including any model ID and usage provided by the upstream. Both tiers
+reject tool-call responses. Provider errors are sanitized.
 
-`stream: true` forwards SSE content and `[DONE]` unchanged. The adapter reads the
-first chunk before committing downstream headers so initial failures can fall
-back. Once bytes have been sent, failures emit an SSE error event and close the
-stream; they never splice in another model.
+With `stream: true`, the first upstream SSE chunk must validate on its own. An
+initial JSON frame split across chunks or a standalone initial `: keep-alive`
+chunk fails validation. A keep-alive comment alongside a complete text event in
+that first chunk is accepted. The adapter then collects and validates the rest of
+the upstream stream before sending downstream headers and replaying the bytes.
+An invalid cheap stream can fall back before any response is sent. If a timeout
+or disconnect leaves a valid buffered text stream, the gateway replays the prefix,
+emits an SSE error event and closes on that tier.
 
 ## Build a calibration artifact
 
@@ -157,19 +162,23 @@ policy, not a guarantee that traffic stays exchangeable for that duration.
 After creating an artifact, restart the gateway. Readiness becomes 200 when its
 schema, hash, identities, scope, epsilon grid and expiry validate. It does not
 probe provider availability or certify the dataset's representativeness.
-Expiry is checked on every request as well as at startup.
+Expiry is checked at startup, on readiness probes and during auto routing.
 
-Auto routes cheap iff `score > threshold`; ties route strong. Missing, malformed,
-expired or mismatched artifacts preserve strong passthrough and readiness 503.
-There is no interpolation between epsilons.
+In-scope auto requests with a valid artifact route cheap only when `score > threshold`
+and the collision check passes. Ties route strong. A prompt absent from the
+calibration entries for a feature vector observed only at zero regret routes
+strong with `feature_collision` even when it clears the threshold. Missing,
+malformed, expired or mismatched artifacts give readiness 503 and send auto
+requests to strong. Epsilon must match a configured grid point.
 
 The calibrated scope accepts one user text message, optionally preceded by one
 system text message, at the configured generation settings and length limit.
 Omitted temperature/max_tokens/top_p are filled with configured values for both
 tiers. Other generation parameters, multi-turn messages, tools, multimodal
-content, n > 1 and excess length go strong. Unknown options are forwarded to
-strong rather than silently dropped. This initial guard does not detect language
-or embedding-based distribution shift; exchangeability remains an assumption.
+content, n > 1 and excess length go strong. The gateway forwards unknown options
+to strong, where the same text-response validation applies, including rejection
+of tool-call completions. Exchangeability remains an assumption. Language and
+embedding-based distribution shift checks are outside this guard's scope.
 
 | API/header | Behavior |
 |---|---|
@@ -203,14 +212,12 @@ Neither readiness nor a happy-path test establishes real-traffic validity.
 
 Tests use synthetic calibration fixtures and mocked HTTPX upstreams, including
 both tiers, SSE ordering, strict ties, invalid/expired artifacts, fallback and
-the calibration CLI. They incur no provider costs. Run the real-output repeated
-split, baseline, negative-control and shift experiments before claiming quality
-or cost guarantees; none have been measured by this increment.
+the calibration CLI. They incur no provider costs. The README links to the frozen
+results and commands for real-output benchmark, sensitivity and shift replays,
+drift evaluation, plotting and live-snapshot verification.
 
 The minimal adapter pools connections and bounds connect/read/total timeouts
 (defaults 5/60/120 seconds per provider attempt; configurable under each model).
 Automatic same-tier retries/backoff, circuit breakers, rate limits, metrics,
 live pricing, audit/drift jobs, embedding features, language/OOD detection, admin
 reload, Docker/Compose and the full evaluation suite remain future increments.
-The existing README offline/Makefile commands are still target interfaces except
-for the calibration command documented here.

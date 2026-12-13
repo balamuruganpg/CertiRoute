@@ -56,8 +56,9 @@ Approximate normal Monte Carlo confidence intervals over independent partitions 
 
 All first-draw CRC thresholds and routing decisions agree exactly; baseline/CertiRoute metrics agree within 1e-12.
 
-Every draw, threshold and partition checksum is in draws.jsonl; risk quantiles, exceedance fractions, mean total test costs, configurations and hashes are in results.json.
-Partitions can be reconstructed from split-manifest.json and the pinned algorithm.
+In a regenerated run, `draws.jsonl` records every draw, threshold and partition checksum. `results.json` records risk quantiles, exceedance fractions, mean total test costs, configurations and hashes. Partitions can be reconstructed from `split-manifest.json` and the pinned algorithm.
+
+The tables above show the current replay. The [archived G1 JSON](results.json) retains the earlier policy's aggregates, and its CertiRoute table no longer reproduces with the current code. Use the [offline replay command](../../docs/GSM8K_REPEATED.md#reproduce-entirely-offline) for machine-readable results that match these tables.
 
 Models: https://replay-cheap.invalid/v1::mistralai/Mixtral-8x7B-Instruct-v0.1; https://replay-strong.invalid/v1::gpt-4-1106-preview.
 Prompt: Single user message: first 8 GSM8K training examples formatted as 'Question: {question}\nAnswer: {answer}\n\n', then 'Question: {test_question}\nAnswer:'. Full text is in every row.

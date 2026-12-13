@@ -2,12 +2,14 @@
 
 The follow-up [calibration-size and seed sensitivity study](GSM8K_SENSITIVITY.md)
 adds four calibration sizes, five training partitions, five random rankings,
-the no-CRC negative control and plots. This page preserves the original G1 run.
+the no-CRC negative control and plots. This page describes the current replay of
+the original G1 protocol.
 
-The [saved report](../results/gsm8k-repeated/REPORT.md) covers all 1,319 usable frozen
-RouteLLM GSM8K pairs. It implements the G1 repeated-partition protocol on the
-available finite benchmark pool, with random-routing and fixed-threshold baselines.
-It does not complete EVALUATION.md's full guarantee, shift or live-serving suite.
+The [replay report](../results/gsm8k-repeated/REPORT.md) covers all 1,319 usable
+frozen RouteLLM GSM8K pairs, with random-routing and fixed-threshold baselines.
+The [archived G1 JSON](../results/gsm8k-repeated/results.json) preserves the earlier
+policy's aggregates. Its CertiRoute table no longer reproduces with the current
+code. The offline command below generates current results.
 
 ## Reproduce entirely offline
 
@@ -55,7 +57,9 @@ rows, so it is not a pristine new holdout for future model selection.
 - Fit the seven-feature logistic predictor once. Freeze it before scoring the 792-row pool.
 - Generate 1,000 independent pseudorandom permutations of that pool. Each uses
   528 calibration and 264 test rows, with no overlap inside a draw or with training.
-- Select CRC thresholds using calibration rows only, for epsilon 0.01, 0.02, 0.05, 0.10.
+- Select CRC thresholds with `certified_lambda` using calibration rows only,
+  for epsilon 0.01, 0.02, 0.05, 0.10. CertiRoute uses the strict threshold and
+  the zero-regret collision check.
 - Evaluate frozen scores and paired outcomes; repeat cheaply without provider calls.
 - Run the entire first draw through the real FastAPI gateway using its replay
   transport. Verify identical CRC thresholds and routing decisions, and aggregate
@@ -73,11 +77,10 @@ are evaluated on every test partition. Random mixes use cheap probabilities
 cost integrate the Bernoulli routing coins analytically. Their split exceedance
 rates therefore concern conditional expected loss, not realized coin flips.
 
-A further baseline uses a label-independent hash ranking with the same CRC
-calibration rule. Comparing it with CertiRoute at the same epsilon isolates the
-value of the learned ranking more directly. It uses one fixed random ranking;
-this study does not average over ranking seeds. Equal target epsilon does not
-imply exactly equal attained risk.
+A further baseline uses a fixed, label-independent hash ranking with
+`certified_lambda` and the strict threshold alone. The paired comparison measures
+the savings difference against that baseline at equal target epsilon. Attained
+risk can differ between policies.
 
 The sampling unit for confidence intervals is the **whole partition**. Intervals
 use the mean plus/minus a normal quantile times the standard deviation across
@@ -96,10 +99,10 @@ epsilon also prevents claiming that its upper bound confirms the target.
 
 | Epsilon | Mean regret | Adjusted interval | Splits exceeding epsilon | Estimated savings |
 |---|---:|---|---:|---:|
-| 0.01 | 0.00951 | [0.00894, 0.01008] | 42.4% | 4.32% |
-| 0.02 | 0.01859 | [0.01780, 0.01939] | 39.2% | 7.57% |
-| 0.05 | 0.04881 | [0.04752, 0.05011] | 42.5% | 21.69% |
-| 0.10 | 0.09722 | [0.09543, 0.09902] | 42.7% | 38.22% |
+| 0.01 | 0.00951 | [0.00894, 0.01008] | 42.4% | 4.23% |
+| 0.02 | 0.01859 | [0.01780, 0.01939] | 39.2% | 7.42% |
+| 0.05 | 0.04850 | [0.04724, 0.04977] | 42.5% | 21.27% |
+| 0.10 | 0.09638 | [0.09459, 0.09816] | 40.9% | 37.08% |
 
 All four settings meet the specified non-rejection criterion on this pool.
 Individual splits exceeding epsilon are common: CRC controls an expectation,
@@ -107,10 +110,9 @@ not the loss on every test partition. The earlier 20-question pilot exceeding it
 target is therefore not, by itself, evidence of a CRC implementation bug. The
 first-draw gateway comparison finds no disagreement with the precomputed path.
 
-At epsilon 0.05, random-score CRC saves 16.78%, compared with 21.69% for the
-learned ranking: a paired advantage of 4.910 percentage points, with adjusted
-interval [4.523, 5.297]. This supports the value of the current predictor on this
-fixed pool against this random ranking; it does not establish general superiority.
+At epsilon 0.05, random-score CRC saves 16.78% and CertiRoute saves 21.27% in
+the current replay. The mean paired savings advantage is 4.485 percentage points,
+with adjusted interval [4.106, 4.864].
 The fixed `s > 0.5` policy has mean regret 0.28258 despite high savings and does
 not achieve any tested risk target. Full baseline curves, all risk quantiles,
 exceedance fractions, mean costs and individual draws are saved.
@@ -131,7 +133,7 @@ exchangeability, drift, latency and actual billed savings remain untested.
 
 ## Saved artifacts and snapshot rebuilding
 
-`results.json` stores aggregates, ordinary/adjusted intervals, paired comparisons,
+In a regenerated run, `results.json` stores aggregates, ordinary/adjusted intervals, paired comparisons,
 full configuration and provenance. `draws.jsonl` stores every draw's partition
 checksum, thresholds and measurements. `pool-scores.json` holds all frozen pool
 scores and outcomes; `split-manifest.json` identifies the fixed training set and

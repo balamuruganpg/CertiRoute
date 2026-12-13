@@ -15,7 +15,7 @@
 **Non-goals (MVP)**
 
 - Per-prompt guarantees (the guarantee is marginal; see §2.3).
-- Tool calls, vision, audio, or multi-turn agentic traffic in the calibrated path. These are routed to the strong model by the scope guard.
+- Tool, vision, audio and multi-turn agentic requests are outside the calibrated scope. Auto routing sends them to strong. Both tiers accept only supported text completion responses and reject tool-call responses.
 - Training or fine-tuning the LLMs themselves.
 - Multi-tenant billing, SSO, or a production control plane.
 
@@ -29,9 +29,14 @@
 | `M_c`, `M_s` | Cheap and strong models, decoded at fixed settings (temperature 0 for calibration/eval). |
 | `q(X, Y) ∈ [0,1]` | Quality score of output `Y` (verifiable correctness, or a judge-derived score). |
 | `s(X) ∈ [0,1]` | Router score: estimated probability that the cheap model is "good enough". |
-| `λ` | Escalation threshold. Route **cheap iff `s(X) > λ`**; otherwise strong. Larger λ ⇒ more escalation. |
+| `λ` | Escalation threshold for the score rule. Cheap routing requires `s(X) > λ`. Larger λ ⇒ more escalation. |
 | `L(X; λ)` | `1{s(X) > λ} · max(0, q(X, M_s(X)) − q(X, M_c(X)))` — regret of routing cheap, versus always-strong. |
 | `R(λ)` | `E[L(X; λ)]` — expected quality regret. |
+
+In the gateway, a valid artifact and an in-scope request are prerequisites for
+calibrated cheap routing. The artifact also records feature vectors whose
+calibration rows all had zero regret. An unseen prompt with one of those vectors
+routes strong with `feature_collision` when its score would otherwise route it cheap.
 
 Properties we rely on:
 
@@ -91,7 +96,7 @@ flowchart LR
         GW["Ingress: auth, validation, rate limit"] --> Scope["Scope guard"]
         Scope -->|in scope| Router
         Scope -->|out of scope| Strong
-        Router["Router: features + predictor s(x)"] --> Decide{"s(x) > lambda_hat ?"}
+        Router["Router: features + predictor s(x)"] --> Decide{"Score above threshold and collision check passes?"}
         Decide -->|yes| Cheap
         Decide -->|no| Strong
         Cheap["Provider adapter: cheap model"]
@@ -151,16 +156,16 @@ The optional audit sample in that diagram is not implemented. `audit.sample_rate
 
 ### Key properties of the request path
 
-- **Pre-generation routing.** The decision uses only the prompt (and cheap features). The provider buffers the upstream stream in `_collect_stream` before the gateway returns any byte, so a cheap tool call that arrives after the first text frame falls back to strong with no cheap byte delivered. Post-generation cascades (generate cheap → check → escalate) conflict with streaming and add latency, so they are a **(stretch)**.
+- **Pre-generation routing.** The route decision uses the prompt and local features. The provider validates the first upstream SSE chunk on its own, then buffers and validates the collected stream before the gateway sends downstream headers. A cheap tool call that arrives after the first text frame therefore falls back to strong. Post-generation quality cascades remain stretch work.
 - **Fail-safe direction.** Any internal failure (router error, missing/stale artifact, scope-guard doubt) routes to the **strong** model. Failure never silently makes the system *cheaper*.
-- **Fallback only upward.** If the cheap provider errors before the first token, retry on strong (guarantee-preserving). If the strong provider is down, falling back to cheap is allowed only when the client sends `x-certiroute-allow-downgrade: true`; those responses are tagged `degraded` and excluded from the guarantee.
-- **Mid-stream failure** cannot be re-routed; emit an SSE error event, log it, and count it in availability metrics.
+- **Provider fallback.** If the cheap attempt fails before returning a usable response or replay stream, the gateway tries strong once. A failed strong attempt can fall back to cheap only with `x-certiroute-allow-downgrade: true`. That response is tagged `degraded` and excluded from the guarantee.
+- **Interrupted streams.** If an upstream read ends in a timeout or disconnect and the buffered text stream still validates, the gateway replays it, emits an SSE error event and closes the stream. That response stays on the selected tier.
 
 ## 5. Components
 
 ### 5.1 Gateway API (MVP)
 
-- Endpoints registered in `src/certiroute/gateway/app.py`: `POST /v1/chat/completions`, `GET /v1/models` (lists `certiroute/auto`, `certiroute/strong`, and `certiroute/cheap`), `GET /healthz`, and `GET /readyz` (200 with `ready: true` when a valid artifact is loaded; otherwise 503 with `ready: false`). FastAPI also serves its default schema routes `/docs`, `/redoc`, and `/openapi.json`. No other gateway routes are registered.
+- Endpoints registered in `src/certiroute/gateway/app.py`: `POST /v1/chat/completions`, `GET /v1/models` (lists `certiroute/auto`, `certiroute/strong`, and `certiroute/cheap`), `GET /healthz`, and `GET /readyz` (200 with `ready: true` when a valid artifact is loaded; otherwise 503 with `ready: false`). FastAPI also serves `GET/HEAD` on `/docs`, `/docs/oauth2-redirect` (Swagger OAuth redirect), `/redoc`, and `/openapi.json`.
 - Planned, not implemented (no route is registered): `GET /metrics` (Prometheus) and `POST /admin/reload-calibration` (admin key).
 - Model aliases: `certiroute/auto` (calibrated routing), `certiroute/strong`, `certiroute/cheap` (bypass; for debugging and baselines).
 - Request headers: `x-certiroute-epsilon` (must be one of the calibrated ε values), `x-certiroute-mode: auto|strong|cheap`, `x-certiroute-allow-downgrade`.
@@ -169,55 +174,54 @@ The optional audit sample in that diagram is not implemented. `audit.sample_rate
 
 ### 5.2 Scope guard (MVP)
 
-Decides whether a request is covered by the calibration. Out-of-scope requests go to the strong model and are tagged `scope=out`.
-
-- Hard rules: tools/function-calling, images/audio, `n > 1`, very long context beyond calibrated length, unsupported language (if calibration was English-only).
-- Soft rule: embedding distance to the calibration set (for example, kNN distance above a threshold chosen on held-out data) as a lightweight OOD detector.
+The scope guard checks allowed request fields, `n = 1`, fixed decoding settings
+(including `stop` when configured), and the character limit. It accepts one user
+text message, optionally preceded by one system text message. Language and
+embedding-distance checks remain planned. Auto sends out-of-scope requests to
+strong with `scope=out`, including tool requests. The strong adapter still
+validates response shape and rejects completions with tool calls.
 
 ### 5.3 Provider layer (MVP)
 
-- `Provider` protocol: `async chat(request) -> Response | AsyncIterator[Chunk]`, usage accounting, normalized errors.
-- One `OpenAICompatProvider` using `httpx.AsyncClient` (connection pooling, HTTP/2 where supported). Most hosted and local servers (OpenAI, OpenRouter, Together, Groq, vLLM, Ollama) speak this dialect, so one adapter covers both tiers.
-- Timeouts (connect/first-byte/total), retry with exponential backoff and jitter on 429/5xx, per-provider circuit breaker.
-- Cost accounting from a `pricing.yaml` (price per 1M input/output tokens, with an `as_of` date).
+- `Provider.chat` asynchronously returns a validated response dict or a `ProviderStream` with an async byte iterator (`chunks`) and async `close`. Provider errors are normalized to `ProviderError`.
+- Both tiers use `OpenAICompatProvider` and share a pooled `httpx.AsyncClient` with default HTTPX protocol settings and redirects disabled.
+- Each attempt has configurable connect and read timeouts plus an absolute deadline. The gateway uses one attempt per tier on the fallback path. Same-provider retries, backoff and circuit breakers remain planned.
+- The live study meters provider calls with its study configuration and budget journal. Offline replay uses the configured pricing scenarios. The standalone gateway forwards supported usage metadata and leaves cost settlement to the evaluation tools.
 
 ### 5.4 Router (MVP)
 
-Pipeline: `features(X) → s(X)`.
-
-| Feature group | Source | Cost |
-|---|---|---|
-| Prompt embedding | small sentence-embedding model (CPU; ONNX is a stretch) | ~ms |
-| Surface features | token count, code/math markers, language, number of turns | negligible |
-| Cheap-model signals | token logprobs, if the cheap provider returns them; self-reported confidence (stretch) | needs a cheap call → **not** pre-generation |
-
-MVP uses only prompt-side features, keeping the route decision independent of generation. A "probe" variant (feature from a short cheap-model generation) is a stretch ablation.
-
-Predictor: logistic regression or LightGBM on features, trained to predict `P(regret = 0)` on `D_router` (data **disjoint** from calibration data). The predictor's raw output need not be perfectly calibrated; conformal calibration handles the threshold. A better-ranking predictor means more savings at the same ε, never a broken guarantee.
+The extractor counts characters, words, digit fraction, plus signs, multiplication
+signs, code markers and lines. The learned logistic predictor estimates
+`P(regret = 0)` and is fit on `D_router`, disjoint from calibration data. CRC
+calibrates the routing threshold on the frozen score. A length-based legacy
+predictor is also available. Embeddings, other predictors and a short cheap-model
+generation probe remain design options.
 
 ### 5.5 Calibration artifact and loader (MVP)
 
-Immutable JSON, content-addressed by hash:
+Run from the repository root with the project environment active. This fixture
+run generates an artifact and loads it with its matching config during replay.
+Use a fresh output directory for each run.
 
-```json
-{
-  "calibration_id": "cal_2026-11-12_ab12cd",
-  "method": "crc",
-  "loss": "regret_binary_v1",
-  "B": 1.0,
-  "n": 2000,
-  "lambda_by_epsilon": {"0.01": 0.93, "0.02": 0.81, "0.05": 0.62, "0.10": 0.44},
-  "router": {"version": "router_v3", "embedding_model": "<id>", "sha256": "<hash>"},
-  "models": {"cheap": "<provider/model-id>", "strong": "<provider/model-id>"},
-  "quality_metric": {"name": "exact_match+exec", "version": "1"},
-  "data": {"sources": ["mmlu", "gsm8k", "..."], "sha256": "<hash>", "collected_at": "<date>"},
-  "created_at": "<iso8601>"
-}
+```bash
+python -m eval.offline --out results/my-artifact-example
+python -m json.tool results/my-artifact-example/calibration-artifact.json
 ```
 
-(The λ values above are illustrative placeholders.)
+The immutable JSON has `schema_version: 2`, `method: crc`, and
+`loss: clipped_regret_v1`. `lambda_by_epsilon` uses canonical string keys such
+as `"0.1"`. `zero_regret_features` maps feature-vector hashes to calibrated
+prompt hashes. The router identity includes the running extractor and collision
+lookup digests. Each model identity uses `<base URL without trailing slash>::<model ID>`.
+The artifact includes `B`, `n`, the metric, scope and decoding settings, data
+provenance, and `created_at` and `expires_at`. The ID is `cal_` plus a SHA-256
+digest of the canonical content excluding `calibration_id` itself.
 
-The loader checks at startup: schema valid, `models` match gateway config, router hash matches, not expired. Those checks run again on the artifact loaded at startup for `GET /readyz` and for each calibrated route. There is no reload endpoint (`POST /admin/reload-calibration` is planned and not registered); a new artifact requires a process restart. If the checks fail, `readyz` is 503 and traffic goes strong-only.
+At startup the loader validates the JSON schema and content digest, then checks
+the validity interval, model and router identities, metric, scope and epsilon
+grid against the current runtime. `GET /readyz` and auto routing repeat the
+runtime checks on the in-memory artifact. A new artifact takes effect after
+restart. If validation fails, readiness returns 503 and auto routes strong.
 
 ### 5.6 Audit sampler and quality scoring (MVP)
 

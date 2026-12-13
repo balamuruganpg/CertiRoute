@@ -27,7 +27,7 @@ Full-study cost/reservations: **$0.3007853575**; cumulative journal including ea
 attempts and pilots: **$0.3613503325**. One strong-only test request failed; regret
 uses 99 valid strong references. Preserve the journal for any further collection.
 
-## Approved configuration
+## Configuration used on 2026-10-30
 
 [`configs/live.study.json`](../configs/live.study.json) selects:
 
@@ -36,8 +36,9 @@ uses 99 valid strong references. Preserve the journal for any further collection
 | Cheap | `https://api.groq.com/openai/v1` | `openai/gpt-oss-20b` | 0.075 | 0.0375 | 0.30 |
 | Strong | `https://api.x.ai/v1` | `grok-4.20-0309-non-reasoning` | 1.25 | 0.20 | 2.50 |
 
-Prices recorded **2026-10-30** from [Groq](https://console.groq.com/docs/model/openai/gpt-oss-20b)
-and [xAI's full model table](https://docs.x.ai/developers/models.md).
+These are historical prices recorded **2026-10-30** from
+[Groq](https://console.groq.com/docs/model/openai/gpt-oss-20b) and
+[xAI's full model table](https://docs.x.ai/developers/models.md).
 The dated non-reasoning model is deliberate: xAI's `max_completion_tokens` caps
 visible output, not hidden reasoning. The metered transport converts the common
 256-token cap to this parameter and refuses other xAI models. No tools, search,
@@ -55,15 +56,30 @@ Never commit `.env`, print keys, or pass them as command arguments.
 ```bash
 # Local plan only: no credentials needed, no requests, no spend
 python -m eval.live_study
+```
 
+The plan skips provider preflight. Paid runs require `pricing_as_of` to be from
+today through seven days ago. Preflight checks that date before querying either
+provider's catalog, so the bundled 2026-10-30 config no longer passes. For a new
+run, copy the config and update both tiers' `input`, `cached_input` and `output`
+rates from the official sources above, along with `pricing_as_of`.
+
+```bash
+mkdir -p build
+cp configs/live.study.json build/live-study-pricing.json
+```
+
+After editing `build/live-study-pricing.json`, run the paid pilot.
+
+```bash
 # Limited paid pilot: 10 prompts x 2 providers; at most $0.10 additional spend
-python -m eval.live_study --mode pilot --execute --out results/xai-pilot-1
+python -m eval.live_study --config build/live-study-pricing.json --mode pilot --execute --out results/xai-pilot-next
 ```
 
 Pilot is the default mode. It stops after **20 provider calls** (10 per provider),
 or sooner on error/budget exhaustion, with no retries, fallback or automatic continuation.
-It writes `results.json` with each provider's quality, actual token usage, estimated
-cost, p50/p95 latency and errors. It does **not** fit a router or claim a CRC guarantee.
+It writes `results.json` with each provider's quality, available token usage,
+accounted cost, p50/p95 latency and errors. The pilot measures cost and connectivity.
 Its deterministic prompts are drawn from the eventual training partition; full
 execution recollects them, keeping the full held-out test set out of pilot selection.
 Set `pilot_requests` to an even number from 10 to 20 to change the pilot size.
@@ -72,15 +88,16 @@ Review `projected_full_study_usd`, provider errors, and actual account debits be
 continuing. Projection uses mean pilot costs and assumes both models are called for
 every routed test request to allow for fallback. This is a planning estimate, not a
 bound or a guarantee of savings. Full execution requires a complete successful pilot
-with known token/cost accounting, an identical config hash, the same budget journal,
+with accounted costs, an identical config hash, the same budget journal,
 and a projection that fits the remaining allowance. The additional
 `--confirm-account-pricing` flag records your confirmation that account rates and
 pilot debits do not exceed the recorded estimates, and fees fit the $0.49 reserve.
-If actual rates are higher, update the config and run a new pilot; do not confirm:
+If rates are higher or the config ages out, refresh it and run a new pilot with
+the refreshed config. Choose fresh output directories for each new run.
 
 ```bash
 # Only after reviewing the pilot's rate and account charges:
-python -m eval.live_study --mode full --execute --confirm-account-pricing --pilot-report results/xai-pilot-1/results.json --out results/xai-full-1
+python -m eval.live_study --config build/live-study-pricing.json --mode full --execute --confirm-account-pricing --pilot-report results/xai-pilot-next/results.json --out results/xai-full-next
 ```
 
 The full study makes **580 provider calls**, plus possible CertiRoute fallback
@@ -115,18 +132,24 @@ retain their original measured latency, so resumed acquisition may span pacing r
    Cheap-only and strong-only are direct calls without fallback. CertiRoute goes through
    the real FastAPI application in-process, including routing and upward fallback.
 5. Meter every upstream attempt, including failed cheap attempts before fallback.
-   Record actual provider usage, returned model identifier, HTTP status and wall time.
-   Multiply actual tokens by recorded current prices, including validated cached-input
-   counts and discounts. xAI's documented `usage.cost_in_usd_ticks` divided by 10^10
-   overrides token estimates when present. Arbitrary `usage.cost` values are ignored
-   for xAI. See [cost tracking](https://docs.x.ai/developers/cost-tracking).
-   `cost_known` denotes computable accounting, not a reconciled invoice.
-   If cache details are missing, label the full input charge as an uncached upper bound.
-   Unknown usage retains the full reserved cost. Provider caching remains enabled;
+   Record attempt status, HTTP status when received, and wall time. When whole token
+   counts can be priced, the meter stores normalized `usage` and records `returned_model`
+   from that payload when supplied. It uses the run's recorded rates, including
+   validated cached-input counts and discounts, and labels the full input charge as
+   an uncached upper bound when cache details are missing. Valid xAI
+   `usage.cost_in_usd_ticks` divided by 10^10 takes precedence over token estimates.
+   A ticks-only response can have known cost with `usage: null` and no `returned_model`.
+   xAI's `usage.cost` field is ignored. See [cost tracking](https://docs.x.ai/developers/cost-tracking).
+   Attempt `cost_known` records whether the charge could be determined. Observation
+   `cost_known` checks whether all attempt charges are accounted for, which can include
+   a retained reservation for a timeout, cancellation or rejected HTTP success even
+   when that attempt has `cost_known: false`. Provider caching remains enabled;
    [Groq's cache behavior](https://console.groq.com/docs/prompt-caching) can affect both
    cost and latency, so policy order is randomized and cache metadata is retained.
-6. Save raw responses, usage, per-request observations, quality, clipped regret, p50/p95
-   latency and error rates. Report acquisition spend separately from test policy spend.
+6. Save extracted assistant text on successful responses and selected attempt metadata
+   in per-request observations. Raw response bodies are discarded. Report quality,
+   clipped regret, p50/p95 latency and error rates, with acquisition spend reported
+   separately from test policy spend.
 
 All request latencies include errors and fallback time; they exclude the intentional
 pacing delay. Error rate counts logical policy requests; a separate upstream-attempt
@@ -142,11 +165,15 @@ each reservation and settlement is flushed to disk. Opening the journal settles 
 reserve that has no settle, at that reserved amount, and marks the line
 `recovered: unsettled_reservation`. A torn final line is copied to
 `build/live-budget.jsonl.quarantine` and the intact prefix is what reloads; a damaged
-line that is followed by a valid entry still refuses to load. An HTTP 429 with no
-priced usage settles at zero. Usage that arrived as a complete object inside an SSE
-or multi-JSON 429 body is priced. A truncated 429 body does not invent a token count:
-the attempt stays a transport error and keeps the reservation. Timeouts, cancellations,
-and HTTP 200 responses with missing usage also keep the whole reservation. Failed runs
+line that is followed by a valid entry still refuses to load. The meter prices
+complete usage received before an interruption, including usage in a complete SSE
+event or JSON object. It checks candidate payloads newest first until one can be priced.
+A 429 read to clean EOF settles at zero when there is no priceable usage, even if the
+body is malformed. A complete 429 refusal followed by a read reset also settles at
+zero without priceable usage. A truncated 429 followed by a reset stays a transport
+error with `http_status: 429`. Timeouts and cancellations retain their respective
+statuses. Without priceable usage, those interrupted reads, other transport errors,
+and successful responses with missing usage keep the full reservation. Failed runs
 and new output directories share the same allowance.
 An exclusive `.lock` prevents concurrent writers. Do not change the journal path or delete
 it between retries: that would reset the local accounting. Remove a stale lock only after
@@ -166,11 +193,13 @@ test requests are not retried; the gateway's existing upward fallback still appl
 To continue the interrupted acquisition in the **same output folder**, use:
 
 ```powershell
-.\.venv\Scripts\python.exe -m eval.live_study --mode full --execute --resume --interval-seconds 15 --confirm-account-pricing --pilot-report results/xai-pilot-1/results.json --out results/xai-full-1
+.\.venv\Scripts\python.exe -m eval.live_study --config build/live-study-pricing.json --mode full --execute --resume --interval-seconds 15 --confirm-account-pricing --pilot-report results/xai-pilot-next/results.json --out results/xai-full-next
 ```
 
-Resume validates the data/splits/config and checks each saved attempt against the
-original budget journal. It reuses every successful acquisition response (including
+Resume requires the original config, still within the pricing window, and validates
+the data and splits against the checkpoint. It checks each saved attempt against the
+original budget journal. If the config ages out, a new run requires a refreshed config
+and matching pilot. Resume reuses successful, cost-accounted acquisition responses (including
 one half of a pair) and retries the first missing response, preserving failed attempts.
 It never selects responses based on correctness. Prior incomplete reports are archived
 before updating `results.json`. Resume is deliberately limited to acquisition before

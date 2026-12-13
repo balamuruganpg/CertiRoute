@@ -2,7 +2,7 @@
 
 For the new 100-example public paired-output dataset, use the
 [GSM8K pilot instructions](GSM8K_PILOT.md). The sections below describe the
-original synthetic smoke test, which remains available unchanged.
+synthetic fixture smoke test as run by the current gateway.
 
 The default router is now a trained logistic classifier, not a fixed length rule.
 This path uses only checked-in local fixtures. It makes no external requests,
@@ -25,11 +25,14 @@ Defaults are `data/eval/sample.jsonl`, `configs/offline.yaml`,
 `--config`, `--pricing`, `--seed` and `--out`. The fixture runner requires fixture
 model IDs; its artifacts must not be reused for real providers.
 
-The existing [saved run](../results/offline-learned/REPORT.md) reports all four
-predeclared epsilon values, along with cheap-only and strong-only baselines.
-Quality is exact-match accuracy. Risk is mean clipped regret relative to strong.
-Costs are the selected tier's input/output token counts times dated hypothetical
-prices, not measured API spend.
+The [archived fixture report](../results/offline-learned/REPORT.md) shows all four
+epsilon values and the two tier-only baselines from the earlier implementation.
+Its savings table no longer reproduces with the current gateway. The current
+default replay saves 0.00% at ε = 0.01 and 0.02, and 1.76% at ε = 0.05 and 0.10.
+Quality and regret agree with the archived table at its displayed precision.
+Quality is exact-match accuracy and risk is mean clipped regret relative to
+strong. Costs use the selected tier's input/output token counts and the fixture's
+dated hypothetical prices.
 
 ## What is learned
 

@@ -24,22 +24,25 @@ digest cache and fails the certificate (`routing_unavailable`, strong). A
 subnormal threshold and a swapped code object still fail closed the way round
 5 describes.
 
-A complete HTTP 429 body followed by `httpx.ReadError` is settled as that
-refusal. For SSE, a complete event with a nonempty data payload followed by a
-complete `[DONE]` qualifies. Bare `data` fields contribute empty values, so two
-in one event produce a newline. If the body has no priceable usage, the hold is
-released (`cost_basis: rate_limit_without_usage`) and the strong fallback can reserve.
-A 429 body that parses and carries usage is priced as before. A truncated
-body stays `transport_error` with `http_status` 429 and keeps the reservation.
-Timeouts, cancellations, other transport errors, and HTTP 200 with missing
-usage still keep the reservation.
+An HTTP 429 body without priceable usage followed by `httpx.ReadError` settles
+as a zero-cost refusal if the body arrived complete. For SSE, a complete event
+with a nonempty data payload followed by a complete `[DONE]` qualifies. Bare
+`data` fields contribute empty values, so two in one event produce a newline.
+The released hold (`cost_basis: rate_limit_without_usage`) leaves room for the
+strong fallback to reserve. A truncated 429 keeps `status: transport_error` and
+`http_status: 429` on a reset. When complete, priceable usage was received, the
+meter settles at that usage even after an interruption. Otherwise, truncated
+reads, timeouts, cancellations, other transport errors and HTTP 200 with missing
+usage keep the reservation.
 
 Cheap responses are text only, including a tool call that sits beside a clean
 delta or message. A choice-level `tool_calls` or `function_call`, a `message`
 tool call next to a text delta, and a delta tool call next to a clean message
 fall back to strong before any client byte. An SSE comment that parses as a
-tool-call payload does too. A `: keep-alive` comment does not. Assistant text
-that merely contains the word `tool_calls` is still text.
+tool-call payload does too. A `: keep-alive` comment alongside a complete text
+event is accepted. A standalone initial keep-alive chunk fails because the
+first chunk must validate by itself. Assistant text that merely contains the
+word `tool_calls` is still text.
 
 Opening a budget journal no longer lets the last JSON object for an id replace
 the charged amount with a smaller one. A later reserve cannot zero a settled
@@ -53,8 +56,8 @@ adds `orphan_recovery: false` so replay applies the actual charge. Rows without
 this flag still use the original recovery marker. A non-numeric `usd` (`string`,
 `null`, array), a boolean, a negative, or a non-finite number is ignored and
 is not copied into a new settle line, so the rest of the file still opens and
-`charged` stays a sum of real dollars. A missing `id` still raises, and the
-file is left untouched.
+`charged` stays a sum of real dollars. Round 7 superseded this round's handling
+of missing IDs. Current replay skips those JSON objects and preserves their lines.
 
 A finished HTTP 429 whose usage object is split across SSE `data:` lines is
 priced from the joined event, the same way the stream checker joins `data:`
@@ -82,16 +85,17 @@ that epsilon accepts that risk. `crc_lambda` is unchanged, so replay numbers tha
 it directly are unchanged. Normal values such as `1e-300` and `1e-9` are left on the
 raw threshold; the hole this closes is the subnormal range, down to `5e-324`.
 
-An HTTP 429 whose body does not contain a priceable usage object settles at a known
-zero (`cost_basis: rate_limit_without_usage`) instead of keeping the full reservation.
-That hold was large enough, on a tight study budget, to make the strong fallback's
-reserve raise `Live budget exhausted` after the cheap attempt had already been refused.
-A 429 body that is SSE or more than one JSON value is scanned for complete JSON
-objects, and the last usage object is priced. A truncated body is not completed and
-does not become a priced 429: status stays `transport_error`, `http_status` stays 429,
-and the reservation is kept. Timeouts, cancellations, other transport errors, and HTTP
-200 responses with missing usage still keep the reservation. One reserve is still one
-attempt.
+A 429 read to clean EOF settles at a known zero (`cost_basis: rate_limit_without_usage`)
+when no priceable usage was received, even if the body is malformed. That hold
+could previously make the strong fallback's reserve raise `Live budget exhausted`
+on a tight study budget. For SSE or multiple JSON values, the meter checks complete
+payloads newest first and uses the first one it can price. A later unpriceable
+usage object can leave an earlier one as the basis. An interrupted read can still
+settle at priceable usage received before the error. A truncated 429 reset retains
+`status: transport_error` and `http_status: 429`, and holds the reservation if no
+usage could be priced. Timeouts, cancellations and other transport errors without
+priceable usage, as well as successful HTTP 200 responses with missing usage, keep
+the reservation. One reserve covers one attempt.
 
 Cheap chat completions and SSE frames are text only. A message may contain `role` and
 `content`; a tool-call finish reason or a tool-call field is an invalid cheap response

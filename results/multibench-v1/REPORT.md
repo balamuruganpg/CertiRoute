@@ -18,4 +18,6 @@ CertiRoute rows use `certified_lambda` and the zero-regret collision map.
 | equal-task portfolio | strong-only | 87.53% | 0.000% | 5.840 | 0.00% |
 | equal-task portfolio | CertiRoute | 85.47% | 4.332% | 4.126 | 29.35% |
 
-40% training; remaining 60% split equally into calibration/test on each of 1,000 seeded draws. Full epsilon grid, random-ranking CRC, fixed threshold and random mixtures are in results.json. Costs per request are averaged before portfolio savings are calculated. See docs/MULTIBENCH.md for provenance, scoring, split rules and limitations.
+The study uses 40% for training and divides the remaining pool between calibration and test on each of 1,000 seeded draws. Costs per request are averaged before portfolio savings are calculated.
+
+The table above shows the current replay. The [archived v1 results](results.json) retain the earlier policy's full epsilon grid and baseline metrics. The archived CertiRoute rows no longer reproduce with the current code. Use the [reproduction commands](../../docs/MULTIBENCH.md#reproduce-offline) to generate the current full grid and baselines. The [study guide](../../docs/MULTIBENCH.md) documents provenance, scoring, split rules and limitations.

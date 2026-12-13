@@ -35,10 +35,12 @@ flowchart LR
     C -->|yes| D[Local learned score]
     T[Calibrated CRC threshold] -.-> D
     D --> E{Score above threshold?}
-    E -->|yes| F[Cheap model]
+    E -->|yes| I{Unseen prompt with a protected feature vector?}
     E -->|no| G[Strong model]
+    I -->|yes| G
+    I -->|no| F[Cheap model]
     C -->|no| G
-    F -->|failure before streaming| G
+    F -->|failure before response is selected| G
     F --> H[Chat response / SSE]
     G --> H
     classDef teal fill:#e2f4f1,stroke:#007e80,color:#123a40
@@ -49,7 +51,10 @@ flowchart LR
 
 **Seven local prompt features + logistic classifier.** No embedding service or
 extra model call. A higher score favors cheap routing; CRC sets the threshold from
-held-out paired labels. Artifacts bind model identities, predictor, metric and scope.
+held-out paired labels. Ties route strong. A prompt absent from the calibration
+entries for a feature vector observed only at zero regret also routes strong
+with `feature_collision`, even if its score clears the threshold. Artifacts bind
+model identities, predictor, metric and scope.
 
 `regret = mean(max(0, quality_strong − quality_routed))`
 
@@ -57,8 +62,6 @@ Regret is **not** the difference between average accuracies. The target concerns
 marginal expected regret under exchangeability, not correctness of every answer.
 
 ## Offline: three benchmarks
-
-![Quality, modeled cost and regret across GSM8K, ARC, MBPP and the equal-task portfolio](results/multibench-v1/plots/comparison.png)
 
 | Benchmark | Frozen pairs | CertiRoute quality | Mean regret | Estimated savings |
 |---|---:|---:|---:|---:|
@@ -77,8 +80,13 @@ portfolio, not one globally calibrated router.
 
 Non-rejection is not proof of validity.
 
-[All baselines and metrics](results/multibench-v1/REPORT.md) ·
+[Current replay table and baselines](results/multibench-v1/REPORT.md) ·
 [Models, sources, scoring and prices](docs/MULTIBENCH.md) · [Data notices](data/eval/multibench/NOTICE.md)
+
+The [archived v1 comparison figure](results/multibench-v1/plots/comparison.png)
+shows the earlier v1 JSON results and no longer reproduces with the current replay.
+For example, the CertiRoute MBPP bar is $0.805 per 1,000 requests in the archived
+figure and $1.349 per 1,000 in the current replay.
 
 ## Live provider results
 
@@ -242,12 +250,12 @@ The study ledger settles a reserve that is still open after a restart at the
 reserved amount. A later line cannot lower a charge that was settled for real;
 an orphan-recovery line can still be replaced by the actual cost. A non-numeric
 `usd` does not make the file unreadable. A torn final journal line
-is quarantined beside the file so the intact prefix still loads. An HTTP 429
-with no priced usage settles at zero, including when that body arrived whole
-and the read then reset, which leaves room for the strong fallback. A 429 whose
-usage is split across SSE data lines settles at that usage. Timeouts,
-cancellations, truncated bodies, other transport errors, and successful
-responses with missing usage keep the reservation. Replacing an artifact file
+is quarantined beside the file so the intact prefix still loads. The meter
+settles any priceable usage received before a timeout, cancellation or reset.
+Otherwise, interrupted reads and successful responses with missing usage keep
+the reservation, except that a 429 read to clean EOF or a complete 429 refusal
+followed by a read reset settles at zero when usage is unpriceable. A complete
+SSE usage event can span several `data:` lines. Replacing an artifact file
 does not retarget a process that has already loaded one.
 
 ## Limitations and next evidence
