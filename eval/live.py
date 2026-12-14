@@ -75,13 +75,15 @@ def _settle_token_usage(
     input_price, cached_price, output_price = (
         Fraction(str(rate)) if isinstance(rate, float) else rate for rate in rates
     )
+    numerator = (prompt - cached) * input_price + cached * cached_price + completion * output_price
     try:
-        cost = float(
-            ((prompt - cached) * input_price + cached * cached_price + completion * output_price)
-            / 1_000_000
-        )
+        cost = float(numerator / 1_000_000)
     except OverflowError:
-        return None
+        # A positive whole-token product can sit above every finite float. The
+        # journal stores only finite dollars; the largest one is still above any hold.
+        if numerator <= 0:
+            return None
+        cost = sys.float_info.max
     if not math.isfinite(cost):
         return None
     stored = dict(usage)
@@ -213,7 +215,8 @@ def _record_sse_response(
     has_data = False
     complete = False
     for data in iter_sse_data_payloads(received, allow_eof=allow_eof):
-        if data.strip() == b"[DONE]":
+        # Field value after the one optional colon space. Only an exact [DONE] completes it.
+        if data == b"[DONE]":
             complete = has_data
             continue
         try:
