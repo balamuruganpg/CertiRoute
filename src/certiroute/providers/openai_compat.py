@@ -41,16 +41,30 @@ def load_response_json(text: str | bytes | bytearray) -> object:
     )
 
 
-def iter_sse_data_payloads(body: bytes | bytearray) -> Iterator[bytes]:
-    """Frame complete SSE data events before decoding their UTF-8 payloads."""
+def iter_sse_data_payloads(body: bytes | bytearray, *, allow_eof: bool = False) -> Iterator[bytes]:
+    """Frame complete SSE data events before decoding their UTF-8 payloads.
+
+    A blank line ends an event. ``allow_eof`` also accepts one line-terminated
+    event at the end of a finished body, which is the stream adapter's clean-EOF
+    rule. A final line with no CR or LF stays open.
+    """
     data_lines: list[bytes] = []
-    for line in bytes(body).removeprefix(BOM_UTF8).splitlines():
-        if not line and data_lines:
+    ended_on_break = False
+    for line in bytes(body).removeprefix(BOM_UTF8).splitlines(keepends=True):
+        if line.endswith(b"\r\n"):
+            content, ended_on_break = line[:-2], True
+        elif line.endswith(b"\n") or line.endswith(b"\r"):
+            content, ended_on_break = line[:-1], True
+        else:
+            content, ended_on_break = line, False
+        if not content and data_lines:
             yield b"\n".join(data_lines)
             data_lines.clear()
-        field, _, value = line.partition(b":")
+        field, _, value = content.partition(b":")
         if field == b"data":
             data_lines.append(value.removeprefix(b" "))
+    if allow_eof and ended_on_break and data_lines:
+        yield b"\n".join(data_lines)
 
 
 def iter_json_documents(text: str) -> list[object]:

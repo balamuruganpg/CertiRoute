@@ -191,7 +191,7 @@ def _price_embedded_usage(
     *,
     nested: bool = False,
 ) -> None:
-    """Price usage from complete JSON values, including wrappers in raw 429 bodies."""
+    """Price usage from complete JSON values. HTTP 429 may nest that usage in a wrapper."""
     for value in reversed(documents):
         for payload in iter_json_objects(value, nested=nested):
             if isinstance(payload.get("usage"), dict):
@@ -205,11 +205,14 @@ def _record_sse_response(
     received: bytearray,
     spec: dict[str, Any],
     host: str | None,
+    *,
+    nested: bool = False,
+    allow_eof: bool = False,
 ) -> bool:
     documents: list[object] = []
     has_data = False
     complete = False
-    for data in iter_sse_data_payloads(received):
+    for data in iter_sse_data_payloads(received, allow_eof=allow_eof):
         if data.strip() == b"[DONE]":
             complete = has_data
             continue
@@ -219,7 +222,7 @@ def _record_sse_response(
             documents.append(load_response_json(text))
         except (ValueError, RecursionError):
             continue
-    _price_embedded_usage(event, documents, spec, host)
+    _price_embedded_usage(event, documents, spec, host, nested=nested)
     return complete
 
 
@@ -733,6 +736,8 @@ def _record_response(
     received: bytearray,
     spec: dict[str, Any],
     host: str | None,
+    *,
+    allow_eof: bool = False,
 ) -> bool:
     """Record usage and report whether a refusal body arrived complete."""
     content_type = response.headers.get("content-type", "")
@@ -742,7 +747,17 @@ def _record_response(
         received, untyped=not media_type, rate_limited=rate_limited
     )
     if classification is True:
-        return _record_sse_response(event, received, spec, host)
+        # A typed 429 can finish on a line break. The stream adapter dispatches
+        # that event at clean EOF; a reset still requires a blank line. Usage
+        # nested in the event is priced the same way as a raw 429 wrapper.
+        return _record_sse_response(
+            event,
+            received,
+            spec,
+            host,
+            nested=rate_limited,
+            allow_eof=allow_eof and rate_limited and media_type == "text/event-stream",
+        )
     # An interrupted read can still have received the entire JSON object.
     try:
         payload = load_response_json(received)
@@ -1198,6 +1213,7 @@ class MeteredTransport(httpx.AsyncBaseTransport):
         received = bytearray()
         attempts = self._attempts.get()
         read_reset = False
+        read_finished = False
         try:
             response = await self.upstream.handle_async_request(request)
             # Allowlist numeric Retry-After only. Never persist raw response headers.
@@ -1213,6 +1229,7 @@ class MeteredTransport(httpx.AsyncBaseTransport):
             finally:
                 await response.aclose()
             event["status"] = response.status_code
+            read_finished = True
             # HTTPX has already decoded the body. Attach the upstream headers after
             # buffering so a Content-Encoding header cannot trigger a second decode.
             buffered = httpx.Response(
@@ -1237,7 +1254,9 @@ class MeteredTransport(httpx.AsyncBaseTransport):
                 if response is not None:
                     if event["status"] != response.status_code:
                         event["http_status"] = response.status_code
-                    complete_body = _record_response(event, response, received, spec, host)
+                    complete_body = _record_response(
+                        event, response, received, spec, host, allow_eof=read_finished
+                    )
                     # Acquisition can retry a complete refusal after a reset.
                     # A priced attempt keeps both the reset and its settled usage.
                     if read_reset and response.status_code == 429 and complete_body:
