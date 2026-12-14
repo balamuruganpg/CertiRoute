@@ -49,9 +49,12 @@ def crc_lambda(
     """Return the smallest feasible threshold, or the zero-loss threshold 1.
 
     Corrected risk = (sum(regrets with score > lambda) + B)/(n+1).
-    Positive regret is compared exactly using the supplied float values. The
-    zero-regret floor keeps the float value of B/(n+1). Equal scores are
-    excluded together at their threshold because selection is strict.
+    Positive regret is compared exactly using the supplied float values.
+    Equality with epsilon is feasible. When the exact empty-selection term
+    ``B/(n+1)`` already exceeds epsilon, the result is 1 even if the float of
+    that term does not. With no positive loss to place, the zero-regret floor
+    keeps the float value of ``B/(n+1)``. Equal scores are excluded together
+    at their threshold because selection is strict.
     Empty or invalid data raises ValueError.
     """
     if not isfinite(B) or B <= 0 or not isfinite(eps) or not 0 <= eps <= B:
@@ -75,6 +78,11 @@ def crc_lambda(
         ),
         reverse=True,
     )
+    # float(B/(n+1)) can sit below the true ratio, so the gate above misses an
+    # epsilon that still loses to the exact empty-selection term. A positive
+    # score is not a feasible cutoff in that case.
+    if regret_budget < 0:
+        return 1.0 if losses else 0.0
     total_regret = Fraction(0)
     for score, regret in losses:
         total_regret += Fraction(regret)

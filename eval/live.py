@@ -34,12 +34,16 @@ from eval.repeated import quantile
 
 
 def _whole_tokens(value: object) -> int | None:
-    """Whole token counts, including JSON ``10.0``. Booleans and fractions stay unknown."""
+    """Whole token counts, including JSON ``10.0``. Booleans and fractions stay unknown.
+
+    Integers above the float maximum stay counts. Their dollar product is priced
+    later and, when it overflows, stored as the largest finite dollar.
+    """
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    if not 0 <= value <= sys.float_info.max:
-        return None
-    if isinstance(value, float) and (not value.is_integer() or value > 2**53):
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if not math.isfinite(value) or not value.is_integer() or value < 0 or value > 2**53:
         return None
     return int(value)
 

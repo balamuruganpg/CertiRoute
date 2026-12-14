@@ -2101,18 +2101,44 @@ def _completion(usage):
     )
 
 
-@pytest.mark.parametrize(
-    "host,ticks,known,cost", [("api.x.ai", 1, True, 1e-10), ("cheap.test", None, False, CHEAP_HOLD)]
-)
-def test_unrepresentable_tokens_do_not_interrupt_metering(tmp_path, host, ticks, known, cost):
-    usage = {"prompt_tokens": 10**309, "completion_tokens": 0}
-    if ticks is not None:
-        usage["cost_in_usd_ticks"] = ticks
-    attempt = _run_meter(tmp_path / "budget.jsonl", _completion(usage), host=host)
+def test_huge_whole_token_count_is_priced_and_ticks_still_win(tmp_path):
+    path = tmp_path / "budget.jsonl"
+    usage = {"prompt_tokens": 10**309, "completion_tokens": 0, "cost_in_usd_ticks": 1}
+    attempt = _run_meter(path, _completion(usage), host="api.x.ai")
     assert attempt["ok"] is True
-    assert attempt["usage"] is None
-    assert attempt["cost_known"] is known
-    assert attempt["cost_usd"] == pytest.approx(cost, rel=1e-14, abs=0)
+    assert attempt["cost_known"] is True
+    assert attempt["cost_basis"] == "xai_reported_usd_ticks"
+    assert attempt["cost_usd"] == pytest.approx(1e-10, rel=1e-14, abs=0)
+    assert attempt["usage"] == usage
+    assert not Budget(path, 1).halted
+
+    halt_path = tmp_path / "halt.jsonl"
+    plain = {"prompt_tokens": 10**309, "completion_tokens": 0}
+    response = _completion(plain)
+    spec = {"tier": "cheap", "model": "cheap-v1", **CHEAP_PRICES}
+    budget = Budget(halt_path, 1)
+    meter = MeteredTransport(
+        httpx.MockTransport(lambda _: response), budget, {"cheap.test": spec}
+    )
+
+    async def run():
+        async with httpx.AsyncClient(transport=meter) as client:
+            return await client.post(
+                "https://cheap.test/v1/chat/completions",
+                json={"model": spec["model"], "messages": MESSAGES, "max_tokens": 256},
+            )
+
+    with pytest.raises(ValueError, match="exceeded its reservation"):
+        asyncio.run(run())
+    halted = meter.calls[0]
+    assert halted["ok"] is True
+    assert halted["cost_known"] is True
+    assert halted["cost_basis"] == "uncached_input_upper_bound"
+    assert halted["cost_usd"] == 7.5e301
+    assert halted["usage"] == plain
+    assert halted["reserved_usd"] == CHEAP_HOLD
+    assert budget.halted
+    assert Budget(halt_path, 1).halted
 
 
 def test_cap_uses_same_sum_as_replayed_journal(tmp_path):

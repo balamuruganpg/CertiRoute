@@ -58,10 +58,13 @@ Guarantee (Angelopoulos et al., *Conformal Risk Control*): if a fresh test point
 
 The implementation compares the sum of selected positive regrets with
 `(n + 1) * epsilon - B` using the exact values of the supplied floats. Equality
-is feasible. With zero selected regret, the floor is the float value of
-`B / (n + 1)`. Positive losses are added in descending score order. If adding
-a loss first crosses the bound, that score is the threshold. The strict
-`score > threshold` rule excludes every row tied at that score.
+is feasible. If that exact empty-selection term is already negative, no cutoff
+is feasible and the result is 1, even when `float(B / (n + 1))` is not strictly
+above epsilon. With no positive loss to place, the zero-regret floor remains
+the float value of `B / (n + 1)`. Positive losses are added in descending score
+order. If adding a loss first crosses a non-negative bound, that score is the
+threshold. The strict `score > threshold` rule excludes every row tied at that
+score.
 
 Practical consequence: with `B = 1`, a meaningful (non-trivial) λ̂ needs roughly `n ≥ B/ε − 1` calibration points (e.g. ε = 0.01 needs ≳ 100; we will use ≥ 1,000 anyway for stable λ̂).
 
