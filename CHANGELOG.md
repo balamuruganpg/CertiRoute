@@ -1,5 +1,19 @@
 # Changelog
 
+## Round 43
+
+- Calculate the DKW threshold in log space so very small positive `alpha`
+  values produce a finite bound.
+- Preserve spaces in SSE field names and require the initial text event to be
+  framed within the first chunk when more chunks follow. A bare `data` field
+  adds an empty value to its event.
+- Journal replay skips negative amounts even when they underflow to zero.
+  A later settlement above its original hold raises the charge and halts
+  new reservations.
+- Full acquisition retries a complete HTTP 429 refusal followed by a read
+  reset on the usual 429 schedule. Catalog failures identify the provider,
+  status and failed catalog request.
+
 ## Round 42
 
 - The published local bearer requires the literal environment value `1` and an

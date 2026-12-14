@@ -247,22 +247,17 @@ def _sse_lines(text: str) -> tuple[list[str], bool]:
     return lines, ends_with_break
 
 
-def _chunk_is_completion_start(chunk: bytes) -> bool:
-    """True when the first chunk is a complete chat stream start.
+def _chunk_is_completion_start(chunk: bytes, *, allow_eof_dispatch: bool = False) -> bool:
+    """Validate SSE fields and require a blank line to dispatch the first text event.
 
-    Anything else — a comment, a partial token, ``[DONE]`` alone, an error
-    event, HTML, or bytes that are not UTF-8 — is a failure. The caller raises
-    before committing downstream bytes, including when a valid document is
-    split. Lines end only on CR, LF, or CRLF. A pending event whose last line
-    reached one of those boundaries is finished, as an SSE parser dispatches
-    at end of file. A chunk that stops mid-line is not a complete frame.
+    At clean EOF, a line-terminated event can also provide the first text.
+    A chunk boundary alone does not terminate an event.
     """
     try:
-        text = chunk.decode("utf-8")
+        text = chunk.decode("utf-8-sig")
     except UnicodeDecodeError:
         return False
-    stripped = text.lstrip("\ufeff \t\r\n")
-    if not stripped or stripped.startswith(("{", "[")):
+    if text.lstrip(" \t\r\n").startswith(("{", "[")):
         return False
 
     data_lines: list[str] = []
@@ -289,7 +284,7 @@ def _chunk_is_completion_start(chunk: bytes) -> bool:
         saw_payload = True
         return True
 
-    lines, ended_on_break = _sse_lines(stripped)
+    lines, ended_on_break = _sse_lines(text)
     for line in lines:
         if line == "":
             if not finish():
@@ -300,20 +295,16 @@ def _chunk_is_completion_start(chunk: bytes) -> bool:
             if _comment_carries_tool_call(line):
                 return False
             continue
-        field, separator, value = line.partition(":")
-        if not separator:
-            continue
-        if value.startswith(" "):
-            value = value[1:]
+        field, _, value = line.partition(":")
+        value = value.removeprefix(" ")
         if field == "event":
             event_name = value
         elif field == "data":
             data_lines.append(value)
-    # A CR/LF-terminated line is complete. At the end of this buffer the missing
-    # blank line is the dispatch an SSE parser does at EOF. A mid-line ending is not.
+    framed_start = saw_payload
     if open_event and not (ended_on_break and finish()):
         return False
-    return saw_payload
+    return saw_payload if allow_eof_dispatch else framed_start
 
 
 class OpenAICompatProvider:
@@ -361,7 +352,10 @@ class OpenAICompatProvider:
                     first = await anext(iterator, None)
                     if first is None:
                         raise ProviderError("Upstream returned an empty stream.")
-                    if not _chunk_is_completion_start(first):
+                    if not _chunk_is_completion_start(first) and (
+                        not _chunk_is_completion_start(first, allow_eof_dispatch=True)
+                        or await anext(iterator, None) is not None
+                    ):
                         raise ProviderError("Upstream returned an invalid chat completion.")
                     streamed = (iterator, first)
                 else:
@@ -416,7 +410,7 @@ class OpenAICompatProvider:
         except httpx.HTTPError as exc:
             failure = ProviderError("Upstream stream disconnected.")
             failure.__cause__ = exc
-        if not _chunk_is_completion_start(b"".join(chunks)):
+        if not _chunk_is_completion_start(b"".join(chunks), allow_eof_dispatch=failure is None):
             if failure is not None:
                 raise failure
             raise ProviderError("Upstream returned an invalid chat completion.")

@@ -785,6 +785,16 @@ def _parse_journal_int(text: str) -> int | None:
         return None
 
 
+def _parse_journal_float(text: str) -> float | None:
+    value = float(text)
+    if value == 0 and text.startswith("-"):
+        # Only a zero mantissa denotes zero before float conversion.
+        mantissa = text.lower().partition("e")[0]
+        if mantissa.strip("-0."):
+            return None
+    return value
+
+
 def _later_journal_line_parses(lines: list[bytes]) -> bool:
     for line in lines:
         try:
@@ -824,7 +834,7 @@ def _split_journal(raw: bytes) -> tuple[list[Any], int]:
                 raise json.JSONDecodeError("Blank journal line", text, 0)
             return events, prefix_len
         try:
-            event = json.loads(text, parse_int=_parse_journal_int)
+            event = json.loads(text, parse_int=_parse_journal_int, parse_float=_parse_journal_float)
         except json.JSONDecodeError:
             if _later_journal_line_parses(lines[index + 1 :]):
                 raise
@@ -968,13 +978,13 @@ class Budget:
         previous = self._settle_event.get(ident)
         recovery = _is_orphan_recovery(event)
         if previous is None or (_is_orphan_recovery(previous) and not recovery):
-            hold = float(self._reserve_metadata[ident]["usd"])
-            self.halted = self.halted or usd > hold
             self.settled.add(ident)
-        elif usd > self.entries[ident]:
-            self.halted = self.halted or event.get("reservation_exceeded") is True
-        else:
+        elif usd <= self.entries[ident]:
             return
+        elif event.get("reservation_exceeded") is True:
+            self.halted = True
+        hold = float(self._reserve_metadata[ident]["usd"])
+        self.halted = self.halted or usd > hold
         self.entries[ident] = usd
         # A later recovery can raise the charge. Keep the actual settlement
         # as the replay marker once one has been applied.

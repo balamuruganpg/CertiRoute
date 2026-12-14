@@ -21,6 +21,6 @@ def score_shift(
     distance = max(
         abs(bisect_right(a, x) / len(a) - bisect_right(b, x) / len(b)) for x in set(a + b)
     )
-    log_term = math.log(4 * windows / alpha)
+    log_term = math.log(4 * windows) - math.log(alpha)
     threshold = math.sqrt(log_term / (2 * len(a))) + math.sqrt(log_term / (2 * len(b)))
     return {"statistic": distance, "threshold": threshold, "detected": distance > threshold}

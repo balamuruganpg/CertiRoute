@@ -165,7 +165,9 @@ each reservation and settlement is flushed to disk. Opening the journal settles 
 reserve that has no settle, at that reserved amount, and marks the line
 `recovered: unsettled_reservation`. The first actual settlement can replace a
 provisional recovery charge. Once an actual settlement exists, later rows can
-raise the charge, including later recovery rows. A torn final line is copied to
+raise the charge, including later recovery rows. Replay skips negative amounts
+even when float conversion would round them to zero. Skipped rows stay in the
+journal. A torn final line is copied to
 `build/live-budget.jsonl.quarantine` and the intact prefix is what reloads; a damaged
 line that is followed by a valid entry still refuses to load. The meter prices
 complete usage received before an interruption, including usage in a complete SSE
@@ -184,11 +186,13 @@ it between retries: that would reset the local accounting. Remove a stale lock o
 confirming no study process is running; preserve the journal.
 If any provider reports a charge above its reservation, persist the actual charge and
 halt subsequent calls, including after restarting the command, until the discrepancy
-is reviewed. Provider-side spend limits remain the final billing backstop.
+is reviewed. Replay also halts when a later settlement raises a charge above its
+original hold. Provider-side spend limits remain the final billing backstop.
 
 A failed run saves `status: incomplete` and partial observations. It does not publish
 incomplete samples as a completed study. Full acquisition retries HTTP 429 up to three
-times, waiting at least 60, 120 and 240 seconds, respectively, or the numeric
+times, including when a complete refusal is followed by a read reset. It waits at
+least 60, 120 and 240 seconds, respectively, or the numeric
 `Retry-After` value if longer. A delay above 300 seconds stops collection for quota
 review. All attempts remain metered, including unknown-cost reservations. Other
 failures, truncated answers and wrong answers are not retried. Pilots and held-out
@@ -221,7 +225,9 @@ limits but cannot remove a daily quota. See [Groq's rate-limit documentation](ht
 Numeric `Retry-After` is recorded; raw response headers and error bodies are not logged.
 Acquisition failures display the provider and HTTP status, without raw error bodies or
 credentials. They use the status from the response headers even if reading the body
-fails. HTTP 402 means to check provider credits and key spending limits before
+fails. A failed HTTP catalog check identifies the provider, status and catalog request.
+Completion reservations begin after these checks. HTTP 402 means to check provider
+credits and key spending limits before
 retrying. A missing HTTP status means no response headers were received. Fix the cause first,
 then resume eligible acquisition using the original output folder and budget journal.
 

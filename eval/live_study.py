@@ -44,9 +44,11 @@ from eval.offline import code_provenance, write_json
 class AcquisitionError(ValueError):
     """Actionable diagnostics built only from local labels and HTTP status codes."""
 
-    def __init__(self, tier: str, status: int | None, cost_known: bool) -> None:
+    def __init__(
+        self, tier: str, status: int | None, cost_known: bool, *, catalog: bool = False
+    ) -> None:
         provider = {"cheap": "Groq", "strong": "xAI"}[tier]
-        hint = "Acquisition stopped; incomplete pairs cannot be used for calibration."
+        hint = ""
         if status == 402:
             hint = "Check provider credits and API-key spending limits before retrying."
         elif status in (401, 403):
@@ -55,8 +57,12 @@ class AcquisitionError(ValueError):
             hint = "Provider rate limit reached; review quota and pacing before retrying."
         elif status is None:
             hint = "No HTTP response received; check connectivity or provider availability."
-        elif not cost_known:
+        elif not catalog and not cost_known:
             hint = "Provider usage/cost is missing; the budget reservation has been retained."
+        if catalog:
+            hint = f"Model catalog request failed. {hint}".rstrip()
+        elif not hint:
+            hint = "Acquisition stopped; incomplete pairs cannot be used for calibration."
         self.diagnostic = {"provider": provider, "http_status": status, "hint": hint}
         super().__init__(
             f"{provider}: HTTP {status if status is not None else 'unavailable'}. {hint}"
@@ -123,7 +129,7 @@ async def preflight(spec: dict[str, Any], keys: dict[str, str]) -> None:
                 provider["base_url"] + "/models", headers={"Authorization": "Bearer " + keys[tier]}
             )
             if response.status_code != 200:
-                raise AcquisitionError(tier, response.status_code, False)
+                raise AcquisitionError(tier, response.status_code, False, catalog=True)
             models = response.json()["data"]
             model = next((m for m in models if m["id"] == provider["model"]), None)
             if model is None:
@@ -287,6 +293,9 @@ async def study(
         # Budget exhaustion causes zero attempts. Stop rather than fabricate a provider error.
         if not attempts:
             raise ValueError("No metered attempt; stopped before exceeding budget")
+        if status is None and attempts[-1]["status"] == 429:
+            # The meter classified a complete refusal even though the read raised.
+            status = 429
         observation = {
             "id": identifier,
             "policy": policy,

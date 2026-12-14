@@ -84,11 +84,14 @@ completion, including any model ID and usage provided by the upstream. Both tier
 reject tool-call responses and malformed `finish_reason` values. A finish
 reason may be a string, null or absent. Provider errors are sanitized.
 
-With `stream: true`, the first upstream SSE chunk must contain a framed text
-event. Bare JSON with an SSE content type, an initial event split across
-chunks and a standalone initial `: keep-alive` chunk fail validation. A
-keep-alive comment alongside a complete text event in
-that first chunk is accepted. The adapter then collects and validates the rest of
+With `stream: true`, the first upstream SSE chunk must contain a text event
+closed by a blank line. A stream that reaches clean EOF after a single chunk
+can also end with a line-terminated text event. Bare JSON with an SSE content
+type, an initial event split across chunks and a standalone initial
+`: keep-alive` chunk fail validation. Field names are exact, so ` data` is
+ignored and bare `data` adds an empty value to the current event. A keep-alive
+comment alongside a complete text event in the first chunk is accepted. The
+adapter then collects and validates the rest of
 the upstream stream before sending downstream headers and replaying the bytes.
 An invalid cheap stream can fall back before any response is sent. If a timeout
 or disconnect leaves a valid buffered text stream, the gateway replays the prefix,
