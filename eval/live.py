@@ -48,10 +48,32 @@ def _whole_tokens(value: object) -> int | None:
     return int(value)
 
 
+def _token_dollars(numerator: int | Fraction) -> float | None:
+    """Dollars for a per-million token product.
+
+    A positive product above every finite float is stored as the largest one.
+    That dollar still exceeds any hold the journal can reserve.
+    """
+    try:
+        cost = float(numerator / 1_000_000)
+    except OverflowError:
+        if numerator <= 0:
+            return None
+        return sys.float_info.max
+    if not math.isfinite(cost):
+        return None
+    return cost
+
+
 def _settle_token_usage(
     usage: dict[str, Any], spec: dict[str, Any]
 ) -> tuple[float, str, dict[str, Any]] | None:
-    """Price whole-number usage. A null cache count is the details-free upper bound."""
+    """Price whole-number usage. A null cache count is the details-free upper bound.
+
+    A cache count that is not a whole number, or is above the prompt, is not a
+    split we can price. It still settles at the largest finite dollar when both
+    the uncached and the fully cached readings overflow.
+    """
     prompt = _whole_tokens(usage.get("prompt_tokens"))
     completion = _whole_tokens(usage.get("completion_tokens"))
     if prompt is None or completion is None:
@@ -61,17 +83,10 @@ def _settle_token_usage(
         raw_details = {}
     if not isinstance(raw_details, dict):
         return None
-    explicit_cache = "cached_tokens" in raw_details and raw_details["cached_tokens"] is not None
-    if explicit_cache:
-        cached = _whole_tokens(raw_details["cached_tokens"])
-        if cached is None or cached > prompt:
-            return None
-    else:
-        cached = 0
-    if explicit_cache and "cached_input" in spec:
-        basis = "actual_usage_times_recorded_cache_prices"
-    else:
-        basis = "uncached_input_upper_bound"
+    raw_cache = raw_details.get("cached_tokens")
+    cached = _whole_tokens(raw_cache) if raw_cache is not None else 0
+    if cached is not None and cached > prompt:
+        cached = None
     rates = (spec["input"], spec.get("cached_input", spec["input"]), spec["output"])
     if any(isinstance(rate, float) and not math.isfinite(rate) for rate in rates):
         return None
@@ -79,22 +94,26 @@ def _settle_token_usage(
     input_price, cached_price, output_price = (
         Fraction(str(rate)) if isinstance(rate, float) else rate for rate in rates
     )
-    numerator = (prompt - cached) * input_price + cached * cached_price + completion * output_price
-    try:
-        cost = float(numerator / 1_000_000)
-    except OverflowError:
-        # A positive whole-token product can sit above every finite float. The
-        # journal stores only finite dollars; the largest one is still above any hold.
-        if numerator <= 0:
+    basis = "uncached_input_upper_bound"
+    output_product = completion * output_price
+    if cached is None:
+        # The cheapest cache split bounds every possible split from below.
+        cost = _token_dollars(prompt * min(input_price, cached_price) + output_product)
+        if cost != sys.float_info.max:
             return None
-        cost = sys.float_info.max
-    if not math.isfinite(cost):
-        return None
+    else:
+        if raw_cache is not None and "cached_input" in spec:
+            basis = "actual_usage_times_recorded_cache_prices"
+        cost = _token_dollars(
+            (prompt - cached) * input_price + cached * cached_price + output_product
+        )
+        if cost is None:
+            return None
     stored = dict(usage)
     stored["prompt_tokens"] = prompt
     stored["completion_tokens"] = completion
     details = dict(raw_details)
-    if explicit_cache:
+    if raw_cache is not None and cached is not None:
         details["cached_tokens"] = cached
         stored["prompt_tokens_details"] = details
     else:
@@ -146,6 +165,25 @@ def reservation_usd(messages: object, max_tokens: int, prices: dict[str, Any]) -
     return float(Fraction("1.10") * base / 1_000_000)
 
 
+def _reported_dollars(value: object) -> float | None:
+    """Finite, non-negative provider dollars.
+
+    A positive integer above every finite float is the largest finite dollar.
+    Booleans, negatives, NaN, and infinities are not charges.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if value < 0:
+        return None
+    try:
+        amount = float(value)
+    except OverflowError:
+        return sys.float_info.max
+    if not math.isfinite(amount):
+        return None
+    return amount
+
+
 def _apply_usage_price(
     event: dict[str, Any],
     payload: dict[str, Any],
@@ -165,21 +203,16 @@ def _apply_usage_price(
             usage=stored_usage,
             returned_model=payload.get("model"),
         )
-    billed = usage.get("cost")
-    if (
-        host == "openrouter.ai"
-        and isinstance(billed, (int, float))
-        and not isinstance(billed, bool)
-        and math.isfinite(billed)
-        and billed >= 0
-    ):
-        event.update(
-            cost_usd=float(billed),
-            cost_known=True,
-            cost_basis="provider_reported",
-        )
-        if event["usage"] is None:
-            event["usage"] = dict(usage)
+    if host == "openrouter.ai":
+        billed = _reported_dollars(usage.get("cost"))
+        if billed is not None:
+            event.update(
+                cost_usd=billed,
+                cost_known=True,
+                cost_basis="provider_reported",
+            )
+            if event["usage"] is None:
+                event["usage"] = dict(usage)
     ticks = usage.get("cost_in_usd_ticks")
     if host == "api.x.ai" and type(ticks) is int and 0 <= ticks <= 10**15:
         event.update(
@@ -323,7 +356,9 @@ def _json_field_colon(text: str, start: int, end: int) -> int | None:
     return None
 
 
-def _sse_extension_colon(text: str, index: int, decoder: json.JSONDecoder) -> int | None:
+def _sse_extension_colon(
+    text: str, index: int, decoder: json.JSONDecoder, spec: dict[str, Any]
+) -> int | None:
     if field := _SSE_EXTENSION_FIELD.match(text, index):
         return field.end() - 1
     first = text[index : index + 1]
@@ -357,37 +392,31 @@ def _sse_extension_colon(text: str, index: int, decoder: json.JSONDecoder) -> in
             return _json_field_colon(text, index, end)
         if (
             gap.end() != end
-            and _has_usage_document(document)
+            and _has_usage_document(document, spec)
             and (bracket_at == index or only_placeholders)
         ):
             # Whitespace after a usage array starts a separate field when that
             # array leads the line or follows only placeholder arrays. A
             # usage-shaped bracket after a plain label stays in the field name.
             return None
-        if not _placeholder_usage_array(document):
+        if not _placeholder_usage_array(document, spec):
             only_placeholders = False
         end = gap.end()
 
 
-# Finite stand-in rates. Token priceability does not depend on the caller's prices.
+# Stand-in rates for checking usage shape without a provider spec.
 _TOKEN_PRICE_PROBE: dict[str, Any] = {"input": 1, "output": 1}
 
 
 def _provider_reported_charge(usage: dict[str, Any]) -> bool:
     """True for a cost ``_apply_usage_price`` can record without token counts."""
-    billed = usage.get("cost")
-    if (
-        isinstance(billed, (int, float))
-        and not isinstance(billed, bool)
-        and math.isfinite(billed)
-        and billed >= 0
-    ):
+    if _reported_dollars(usage.get("cost")) is not None:
         return True
     ticks = usage.get("cost_in_usd_ticks")
     return type(ticks) is int and 0 <= ticks <= 10**15
 
 
-def _usage_placeholder(value: object) -> bool:
+def _usage_placeholder(value: object, spec: dict[str, Any] = _TOKEN_PRICE_PROBE) -> bool:
     """Usage with nothing to price must not bound recovery.
 
     Non-objects, null token fields, and objects ``_settle_token_usage`` cannot
@@ -396,12 +425,12 @@ def _usage_placeholder(value: object) -> bool:
     """
     if not isinstance(value, dict):
         return True
-    if _settle_token_usage(value, _TOKEN_PRICE_PROBE) is not None:
+    if _settle_token_usage(value, spec) is not None:
         return False
     return not _provider_reported_charge(value)
 
 
-def _placeholder_usage_array(document: object) -> bool:
+def _placeholder_usage_array(document: object, spec: dict[str, Any]) -> bool:
     """An array whose usage members are all placeholders, and it has one."""
     if not isinstance(document, list):
         return False
@@ -409,34 +438,36 @@ def _placeholder_usage_array(document: object) -> bool:
     for payload in iter_json_objects(document, nested=True):
         if "usage" not in payload:
             continue
-        if not _usage_placeholder(payload["usage"]):
+        if not _usage_placeholder(payload["usage"], spec):
             return False
         saw_usage = True
     return saw_usage
 
 
-def _has_usage_document(document: object, *, nested: bool = True) -> bool:
+def _has_usage_document(
+    document: object, spec: dict[str, Any], *, nested: bool = True
+) -> bool:
     return any(
-        "usage" in payload and not _usage_placeholder(payload["usage"])
+        "usage" in payload and not _usage_placeholder(payload["usage"], spec)
         for payload in iter_json_objects(document, nested=nested)
     )
 
 
 def _bound_incomplete_429(
-    fragment: str, decoder: json.JSONDecoder, error_pos: int, has_usage: bool
+    fragment: str, decoder: json.JSONDecoder, error_pos: int, has_usage: bool, spec: dict[str, Any]
 ) -> tuple[int, bool] | None:
     """Find the first extension outside complete JSON documents."""
     documents = iter_json_document_spans(fragment)
     document = None
     for line in _SSE_LINE_START.finditer(fragment):
         field_start = line.end()
-        colon = _sse_extension_colon(fragment, field_start, decoder)
+        colon = _sse_extension_colon(fragment, field_start, decoder, spec)
         if colon is None:
             continue
         if document is None:
             document = next(documents, None)
         while document is not None and document[1] <= field_start:
-            has_usage = has_usage or _has_usage_document(document[2])
+            has_usage = has_usage or _has_usage_document(document[2], spec)
             document = next(documents, None)
         if document is not None and document[0] < field_start < document[1]:
             continue
@@ -447,7 +478,7 @@ def _bound_incomplete_429(
     return None
 
 
-def _classify_429_prefix(text: str, *, framed: bool) -> bool | str | None:
+def _classify_429_prefix(text: str, spec: dict[str, Any], *, framed: bool) -> bool | str | None:
     """Classify a prefix as SSE, raw JSON, bounded raw JSON, or still ambiguous."""
     text = text.rstrip(" \t\r\n")
     decoder = json.JSONDecoder()
@@ -456,7 +487,7 @@ def _classify_429_prefix(text: str, *, framed: bool) -> bool | str | None:
     adjacent = False
     sse: bool | None = None
     while index < len(text):
-        if not adjacent and _sse_extension_colon(text, index, decoder) is not None:
+        if not adjacent and _sse_extension_colon(text, index, decoder, spec) is not None:
             return text[:index] if has_usage else True
         try:
             value, end = decoder.raw_decode(text, index)
@@ -477,7 +508,9 @@ def _classify_429_prefix(text: str, *, framed: bool) -> bool | str | None:
                         index = len(text) - len(next_value)
                         continue
             if fragment.startswith(("[", "{")) and (
-                bound := _bound_incomplete_429(fragment, decoder, error.pos - index, has_usage)
+                bound := _bound_incomplete_429(
+                    fragment, decoder, error.pos - index, has_usage, spec
+                )
             ):
                 end, recovered_usage = bound
                 return text[: index + end] if recovered_usage else True
@@ -503,7 +536,7 @@ def _classify_429_prefix(text: str, *, framed: bool) -> bool | str | None:
             ):
                 # JSON recovery can still read a closed document inside an open container.
                 if (has_usage and container_boundary) or any(
-                    _has_usage_document(item) for item in iter_json_documents(fragment)
+                    _has_usage_document(item, spec) for item in iter_json_documents(fragment)
                 ):
                     return False
                 return True if framed else sse
@@ -521,7 +554,7 @@ def _classify_429_prefix(text: str, *, framed: bool) -> bool | str | None:
                 return False
             return sse
         load_response_json(text[index:end])
-        has_usage = has_usage or _has_usage_document(value)
+        has_usage = has_usage or _has_usage_document(value, spec)
         if end == len(text):
             return False if has_usage else sse
         index = end
@@ -543,6 +576,7 @@ def _classify_429_prefix(text: str, *, framed: bool) -> bool | str | None:
 def _json_field_suffix(
     line: bytes | bytearray,
     json_start: bytes,
+    spec: dict[str, Any],
     *,
     rate_limited: bool = False,
     include_json_colons: bool = True,
@@ -588,7 +622,7 @@ def _json_field_suffix(
                     ":" in string[0] for string in re.finditer(r'"(?:[^"\\]|\\.)*"', suffix[:end])
                 )
             )
-            has_usage = has_usage or _has_usage_document(document, nested=rate_limited)
+            has_usage = has_usage or _has_usage_document(document, spec, nested=rate_limited)
         if not first:
             adjacent.add(suffix[0])
         first = False
@@ -597,7 +631,7 @@ def _json_field_suffix(
 
 
 def _classify_response_body(
-    received: bytearray, *, untyped: bool, rate_limited: bool
+    received: bytearray, spec: dict[str, Any], *, untyped: bool, rate_limited: bool
 ) -> bool | str:
     """Return True for SSE, False for raw JSON, or the raw prefix to recover."""
     start = received.removeprefix(BOM_UTF8).lstrip()
@@ -615,7 +649,7 @@ def _classify_response_body(
     if rate_limited:
         try:
             prefix_text, _ = utf_8_decode(prefix, "strict", False)
-            classification = _classify_429_prefix(prefix_text, framed=framing is not None)
+            classification = _classify_429_prefix(prefix_text, spec, framed=framing is not None)
             if classification is False and framing:
                 # Raw recovery ends where SSE framing begins.
                 return prefix_text
@@ -661,11 +695,11 @@ def _classify_response_body(
             return True
         if rate_limited and following:
             remainder = start[len(first_line) :].lstrip(b"\r\n")
-            return _classify_response_body(remainder, untyped=True, rate_limited=True)
+            return _classify_response_body(remainder, spec, untyped=True, rate_limited=True)
         return False
     try:
         suffix, adjacent, metadata_colon = _json_field_suffix(
-            first_line, json_start, rate_limited=rate_limited
+            first_line, json_start, spec, rate_limited=rate_limited
         )
     except (ValueError, RecursionError):
         return False
@@ -705,6 +739,7 @@ def _classify_response_body(
                 next_suffix, next_adjacent, next_metadata_colon = _json_field_suffix(
                     line,
                     json_start,
+                    spec,
                     rate_limited=rate_limited,
                     include_json_colons=not scalar_prefix,
                 )
@@ -751,7 +786,7 @@ def _record_response(
     media_type = content_type.partition(";")[0].strip().lower()
     rate_limited = response.status_code == 429
     classification = media_type == "text/event-stream" or _classify_response_body(
-        received, untyped=not media_type, rate_limited=rate_limited
+        received, spec, untyped=not media_type, rate_limited=rate_limited
     )
     if classification is True:
         # A typed 429 can finish on a line break. The stream adapter dispatches
@@ -996,8 +1031,12 @@ class Budget:
     def _note_reserve(
         self, replayed: dict[str, Decimal], ident: str, usd: Decimal, event: dict[str, Any]
     ) -> None:
-        """Record a hold. A later line cannot replace a settled charge with less."""
-        if float(usd) == 0:
+        """Record a hold. A later line cannot replace a settled charge with less.
+
+        Exact zero is not a hold. A positive token that underflows to float zero
+        still anchors a later settlement, which may itself be above the hold.
+        """
+        if usd <= 0:
             return
         if ident in self.settled:
             if usd > replayed[ident]:
