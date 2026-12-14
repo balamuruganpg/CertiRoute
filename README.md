@@ -247,25 +247,29 @@ The local development bearer requires the literal environment value
 `CERTIROUTE_ALLOW_INSECURE_LOCAL_KEY=1` and an unset API key. CRC accepts exact
 equality with epsilon. A subnormal CRC threshold does not certify cheap routing.
 The DKW score-shift threshold stays finite for very small positive `alpha`.
+The detector compares the statistic and threshold before rounding for display.
 Cheap responses with malformed finish reasons or tool calls fall back before
 any client byte, including a tool call beside text or after the first text
 frame. The first SSE text event must be framed within the first chunk when
-more chunks follow. SSE field names are matched exactly, including spaces.
+more chunks follow. Later events may span chunks. SSE field names are matched
+exactly, including spaces.
 The study ledger settles a reserve that is still open after a restart at the
 reserved amount. The first actual settlement can replace that provisional
 charge. After an actual settlement, a later line can only raise the charge,
 including a later recovery entry. An applied settlement above the original
-hold halts new reservations. Replay skips non-numeric and negative `usd`
+hold halts new reservations, even if the journal amounts round to the same
+float. Replay skips non-numeric and negative `usd`
 amounts, including negatives that round to zero. A torn final journal line is
 quarantined beside the file so the intact prefix still loads. The meter
 settles any priceable usage received before a timeout, cancellation or reset,
 including complete JSON usage before an invalid UTF-8 tail.
 Otherwise, interrupted reads and successful responses with missing usage keep
 the reservation, except that a 429 read to clean EOF or a complete 429 refusal
-followed by a read reset settles at zero when usage is unpriceable. Both
-refusals follow the HTTP 429 retry schedule during full acquisition. Catalog
-preflight runs before any completion reservation and reports catalog failures
-with the provider and HTTP status. A complete SSE usage event can span several
+followed by a read reset settles at zero when usage is unpriceable. Complete
+429 refusals follow the full-acquisition retry schedule, including after a read
+reset with priceable usage. Catalog preflight runs before any completion
+reservation and reports catalog failures from the received HTTP status without
+waiting for the error body. A complete SSE usage event can span several
 `data:` lines. Replacing an artifact file
 does not retarget a process that has already loaded one.
 

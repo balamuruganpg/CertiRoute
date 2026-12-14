@@ -14,10 +14,11 @@ from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime
+from decimal import Decimal, InvalidOperation
 from fractions import Fraction
 from itertools import chain
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
 import httpx
 
@@ -785,14 +786,15 @@ def _parse_journal_int(text: str) -> int | None:
         return None
 
 
-def _parse_journal_float(text: str) -> float | None:
-    value = float(text)
-    if value == 0 and text.startswith("-"):
-        # Only a zero mantissa denotes zero before float conversion.
-        mantissa = text.lower().partition("e")[0]
-        if mantissa.strip("-0."):
-            return None
-    return value
+class _JournalFloat(float):
+    """Keep the JSON number token available for exact dollar comparisons."""
+
+    token: str
+
+    def __new__(cls, token: str) -> Self:
+        value = super().__new__(cls, token)
+        value.token = token
+        return value
 
 
 def _later_journal_line_parses(lines: list[bytes]) -> bool:
@@ -834,7 +836,7 @@ def _split_journal(raw: bytes) -> tuple[list[Any], int]:
                 raise json.JSONDecodeError("Blank journal line", text, 0)
             return events, prefix_len
         try:
-            event = json.loads(text, parse_int=_parse_journal_int, parse_float=_parse_journal_float)
+            event = json.loads(text, parse_int=_parse_journal_int, parse_float=_JournalFloat)
         except json.JSONDecodeError:
             if _later_journal_line_parses(lines[index + 1 :]):
                 raise
@@ -864,6 +866,17 @@ def _journal_usd(value: object) -> float | None:
     if not math.isfinite(amount) or amount < 0:
         return None
     return amount
+
+
+def _replay_journal_usd(value: object) -> Decimal | None:
+    if _journal_usd(value) is None:
+        return None
+    assert isinstance(value, (int, float))
+    try:
+        amount = Decimal(value.token if isinstance(value, _JournalFloat) else value)
+    except InvalidOperation:
+        return None
+    return amount if amount >= 0 else None
 
 
 def _decimal_total_usd(amounts: Iterable[float]) -> Fraction:
@@ -931,13 +944,14 @@ class Budget:
         self.entries: dict[str, float] = {}
         self.settled: set[str] = set()
         self.halted = False
-        self._reserve_metadata: dict[str, dict[str, Any]] = {}
+        self._reserves: dict[str, tuple[Decimal, dict[str, Any]]] = {}
         self._settle_event: dict[str, dict[str, Any]] = {}
         if path.exists():
             raw = path.read_bytes()
             events, prefix_len = _split_journal(raw)
             if prefix_len != len(raw):
                 _quarantine_torn_tail(path, raw, prefix_len)
+            replayed: dict[str, Decimal] = {}
             for event in events:
                 kind = event.get("event")
                 if kind not in ("reserve", "settle"):
@@ -945,31 +959,36 @@ class Budget:
                 ident = event.get("id")
                 if not isinstance(ident, str) or not ident.strip():
                     continue
-                usd = _journal_usd(event.get("usd"))
+                usd = _replay_journal_usd(event.get("usd"))
                 if usd is None:
                     continue
                 if kind == "reserve":
-                    self._note_reserve(ident, usd, event)
-                elif ident in self.entries:
-                    self._note_settle(ident, usd, event)
+                    self._note_reserve(replayed, ident, usd, event)
+                elif ident in replayed:
+                    self._note_settle(replayed, ident, usd, event)
+            self.entries = {ident: float(usd) for ident, usd in replayed.items()}
             self._settle_orphans()
         self.initial_charged = self.charged
         self._opening_ids = frozenset(self.entries) if run_limit is not None else frozenset()
 
-    def _note_reserve(self, ident: str, usd: float, event: dict[str, Any]) -> None:
+    def _note_reserve(
+        self, replayed: dict[str, Decimal], ident: str, usd: Decimal, event: dict[str, Any]
+    ) -> None:
         """Record a hold. A later line cannot replace a settled charge with less."""
-        if usd <= 0:
+        if float(usd) == 0:
             return
         if ident in self.settled:
-            if usd > self.entries[ident]:
-                self.entries[ident] = usd
+            if usd > replayed[ident]:
+                replayed[ident] = usd
             return
-        current = self.entries.get(ident)
+        current = replayed.get(ident)
         if current is None or usd > current:
-            self.entries[ident] = usd
-            self._reserve_metadata[ident] = event
+            replayed[ident] = usd
+            self._reserves[ident] = (usd, event)
 
-    def _note_settle(self, ident: str, usd: float, event: dict[str, Any]) -> None:
+    def _note_settle(
+        self, replayed: dict[str, Decimal], ident: str, usd: Decimal, event: dict[str, Any]
+    ) -> None:
         """Apply the first settlement. Do not let a later object lower it.
 
         An orphan recovery is provisional until the first actual settlement,
@@ -979,13 +998,13 @@ class Budget:
         recovery = _is_orphan_recovery(event)
         if previous is None or (_is_orphan_recovery(previous) and not recovery):
             self.settled.add(ident)
-        elif usd <= self.entries[ident]:
+        elif usd <= replayed[ident]:
             return
         elif event.get("reservation_exceeded") is True:
             self.halted = True
-        hold = float(self._reserve_metadata[ident]["usd"])
+        hold, _ = self._reserves[ident]
         self.halted = self.halted or usd > hold
-        self.entries[ident] = usd
+        replayed[ident] = usd
         # A later recovery can raise the charge. Keep the actual settlement
         # as the replay marker once one has been applied.
         if previous is None or not recovery:
@@ -996,22 +1015,22 @@ class Budget:
         for ident in list(self.entries):
             if ident in self.settled:
                 continue
-            source = self._reserve_metadata.get(ident, {})
+            hold, source = self._reserves[ident]
             metadata = {
                 key: source[key] for key in ("tier", "model", "calibration_id") if key in source
             }
-            usd = self.entries[ident]
             event = {
                 **metadata,
                 "event": "settle",
                 "id": ident,
-                "usd": usd,
                 "reservation_exceeded": False,
                 "recovered": _ORPHAN_RECOVERY,
             }
-            self.append(event)
+            # Write the exact hold as a JSON number so recovery cannot introduce an overage.
+            fields = json.dumps(event, allow_nan=False)
+            self._append_line(f'{fields[:-1]}, "usd": {hold}}}')
             self.settled.add(ident)
-            self._settle_event[ident] = event
+            self._settle_event[ident] = {**event, "usd": hold}
 
     @property
     def charged(self) -> float:
@@ -1033,8 +1052,11 @@ class Budget:
             return math.inf
 
     def append(self, event: dict[str, Any]) -> None:
+        self._append_line(json.dumps(event, allow_nan=False))
+
+    def _append_line(self, line: str) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        row = (json.dumps(event, allow_nan=False) + "\n").encode("utf-8")
+        row = (line + "\n").encode("utf-8")
         with self.path.open("ab+") as stream:
             if stream.tell():
                 stream.seek(-1, os.SEEK_END)
@@ -1216,16 +1238,13 @@ class MeteredTransport(httpx.AsyncBaseTransport):
                     if event["status"] != response.status_code:
                         event["http_status"] = response.status_code
                     complete_body = _record_response(event, response, received, spec, host)
-                    # A finished refusal body followed by a read reset is still
-                    # that refusal. A cut-off body stays a transport error and
-                    # keeps the reservation. Timeouts are unchanged.
-                    if (
-                        read_reset
-                        and response.status_code == 429
-                        and not event["cost_known"]
-                        and complete_body
-                    ):
-                        event["status"] = 429
+                    # Acquisition can retry a complete refusal after a reset.
+                    # A priced attempt keeps both the reset and its settled usage.
+                    if read_reset and response.status_code == 429 and complete_body:
+                        if event["cost_known"]:
+                            event["complete_rate_limit"] = True
+                        else:
+                            event["status"] = 429
                     # A refusal with no billable usage must not hold the ceiling.
                     # Keeping it can make the strong fallback's reserve exceed the cap.
                     if event["status"] == 429 and not event["cost_known"]:

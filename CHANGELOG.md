@@ -1,5 +1,18 @@
 # Changelog
 
+## Round 44
+
+- Compare the empirical-CDF distance and DKW threshold before rounding them
+  to floats for reporting.
+- Accept a later SSE event split across chunks when the first text event is
+  already framed. Validate the assembled stream before forwarding it.
+- Compare the exact journal amounts during replay so a settlement above its
+  hold halts reservations even when both amounts round to the same float.
+- Report failed catalog checks as soon as the HTTP status is available, so a
+  body reset cannot hide the provider and status.
+- Retry complete HTTP 429 refusals after a read reset during full acquisition,
+  including refusals with priceable usage. Charge each attempt at that usage.
+
 ## Round 43
 
 - Calculate the DKW threshold in log space so very small positive `alpha`

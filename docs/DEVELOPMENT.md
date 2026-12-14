@@ -90,9 +90,9 @@ can also end with a line-terminated text event. Bare JSON with an SSE content
 type, an initial event split across chunks and a standalone initial
 `: keep-alive` chunk fail validation. Field names are exact, so ` data` is
 ignored and bare `data` adds an empty value to the current event. A keep-alive
-comment alongside a complete text event in the first chunk is accepted. The
-adapter then collects and validates the rest of
-the upstream stream before sending downstream headers and replaying the bytes.
+comment alongside a complete text event in the first chunk is accepted. Later
+events can span chunks. The adapter collects and validates the rest of the
+upstream stream before sending downstream headers and replaying the bytes.
 An invalid cheap stream can fall back before any response is sent. If a timeout
 or disconnect leaves a valid buffered text stream, the gateway replays the prefix,
 emits an SSE error event and closes on that tier.

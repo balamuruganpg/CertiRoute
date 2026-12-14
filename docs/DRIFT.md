@@ -11,7 +11,9 @@ This is an executable replay and an operator workflow, not an autonomous product
    alpha=0.05, windows=2)`. The statistic is the maximum empirical-CDF difference.
    The alert threshold is `sqrt(log(4*W/alpha)/(2*n_ref)) + sqrt(log(4*W/alpha)/(2*n_window))`.
    The implementation evaluates the logarithm as `log(4*W) - log(alpha)` to avoid
-   division overflow for very small positive `alpha`.
+   division overflow for very small positive `alpha`. It computes the CDF difference from
+   integer counts and compares it with the threshold at high precision before reporting
+   both as floats.
    This uses two DKW bands and a union bound over W windows. It is conservative with ties.
 2. On alert, serve `model: certiroute/strong` (or `x-certiroute-mode: strong`). Record the
    alert and artifact ID. A score-distribution alert is not proof of quality degradation.

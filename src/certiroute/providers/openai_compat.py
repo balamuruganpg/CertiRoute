@@ -3,7 +3,7 @@
 import asyncio
 import json
 import math
-from codecs import BOM_UTF8
+from codecs import BOM_UTF8, utf_8_decode
 from collections.abc import AsyncIterator, Iterator
 from json import JSONDecodeError
 from typing import cast
@@ -247,14 +247,17 @@ def _sse_lines(text: str) -> tuple[list[str], bool]:
     return lines, ends_with_break
 
 
-def _chunk_is_completion_start(chunk: bytes, *, allow_eof_dispatch: bool = False) -> bool:
+def _chunk_is_completion_start(
+    chunk: bytes, *, first_chunk: bool = False, allow_eof_dispatch: bool = False
+) -> bool:
     """Validate SSE fields and require a blank line to dispatch the first text event.
 
+    In first-chunk mode, stop at the first dispatched text event. A later event
+    may cross a chunk boundary, including inside a UTF-8 character.
     At clean EOF, a line-terminated event can also provide the first text.
-    A chunk boundary alone does not terminate an event.
     """
     try:
-        text = chunk.decode("utf-8-sig")
+        text, _ = utf_8_decode(chunk.removeprefix(BOM_UTF8), "strict", not first_chunk)
     except UnicodeDecodeError:
         return False
     if text.lstrip(" \t\r\n").startswith(("{", "[")):
@@ -289,6 +292,8 @@ def _chunk_is_completion_start(chunk: bytes, *, allow_eof_dispatch: bool = False
         if line == "":
             if not finish():
                 return False
+            if first_chunk and saw_payload:
+                return True
             continue
         open_event = True
         if line.startswith(":"):
@@ -352,7 +357,7 @@ class OpenAICompatProvider:
                     first = await anext(iterator, None)
                     if first is None:
                         raise ProviderError("Upstream returned an empty stream.")
-                    if not _chunk_is_completion_start(first) and (
+                    if not _chunk_is_completion_start(first, first_chunk=True) and (
                         not _chunk_is_completion_start(first, allow_eof_dispatch=True)
                         or await anext(iterator, None) is not None
                     ):

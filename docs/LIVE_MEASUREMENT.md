@@ -186,12 +186,15 @@ it between retries: that would reset the local accounting. Remove a stale lock o
 confirming no study process is running; preserve the journal.
 If any provider reports a charge above its reservation, persist the actual charge and
 halt subsequent calls, including after restarting the command, until the discrepancy
-is reviewed. Replay also halts when a later settlement raises a charge above its
-original hold. Provider-side spend limits remain the final billing backstop.
+is reviewed. Replay compares the journal's exact decimal amounts and halts when
+a later settlement raises a charge above its original hold, even if both amounts
+round to the same reported value. Provider-side spend limits remain the final
+billing backstop.
 
 A failed run saves `status: incomplete` and partial observations. It does not publish
 incomplete samples as a completed study. Full acquisition retries HTTP 429 up to three
-times, including when a complete refusal is followed by a read reset. It waits at
+times, including when a complete refusal is followed by a read reset. Each
+priced attempt retains its usage charge. Acquisition waits at
 least 60, 120 and 240 seconds, respectively, or the numeric
 `Retry-After` value if longer. A delay above 300 seconds stops collection for quota
 review. All attempts remain metered, including unknown-cost reservations. Other
@@ -225,7 +228,8 @@ limits but cannot remove a daily quota. See [Groq's rate-limit documentation](ht
 Numeric `Retry-After` is recorded; raw response headers and error bodies are not logged.
 Acquisition failures display the provider and HTTP status, without raw error bodies or
 credentials. They use the status from the response headers even if reading the body
-fails. A failed HTTP catalog check identifies the provider, status and catalog request.
+fails. A failed HTTP catalog check identifies the provider, status and catalog request
+as soon as the status is available.
 Completion reservations begin after these checks. HTTP 402 means to check provider
 credits and key spending limits before
 retrying. A missing HTTP status means no response headers were received. Fix the cause first,

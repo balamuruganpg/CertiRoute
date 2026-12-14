@@ -125,12 +125,15 @@ async def preflight(spec: dict[str, Any], keys: dict[str, str]) -> None:
     async with httpx.AsyncClient(timeout=30, follow_redirects=False) as client:
         for tier in ("cheap", "strong"):
             provider = spec[tier]
-            response = await client.get(
-                provider["base_url"] + "/models", headers={"Authorization": "Bearer " + keys[tier]}
-            )
-            if response.status_code != 200:
-                raise AcquisitionError(tier, response.status_code, False, catalog=True)
-            models = response.json()["data"]
+            async with client.stream(
+                "GET",
+                provider["base_url"] + "/models",
+                headers={"Authorization": "Bearer " + keys[tier]},
+            ) as response:
+                if response.status_code != 200:
+                    raise AcquisitionError(tier, response.status_code, False, catalog=True)
+                await response.aread()
+                models = response.json()["data"]
             model = next((m for m in models if m["id"] == provider["model"]), None)
             if model is None:
                 raise ValueError("Configured model is unavailable; no completions sent")
@@ -293,7 +296,10 @@ async def study(
         # Budget exhaustion causes zero attempts. Stop rather than fabricate a provider error.
         if not attempts:
             raise ValueError("No metered attempt; stopped before exceeding budget")
-        if status is None and attempts[-1]["status"] == 429:
+        last_attempt = attempts[-1]
+        if status is None and (
+            last_attempt["status"] == 429 or last_attempt.get("complete_rate_limit")
+        ):
             # The meter classified a complete refusal even though the read raised.
             status = 429
         observation = {

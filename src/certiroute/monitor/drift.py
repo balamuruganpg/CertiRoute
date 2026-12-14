@@ -2,6 +2,7 @@
 
 import math
 from bisect import bisect_right
+from decimal import Context, Decimal, localcontext
 
 
 def score_shift(
@@ -18,9 +19,13 @@ def score_shift(
     if any(not math.isfinite(x) or not 0 <= x <= 1 for x in reference + current):
         raise ValueError("Scores must be finite and in [0,1].")
     a, b = sorted(reference), sorted(current)
-    distance = max(
-        abs(bisect_right(a, x) / len(a) - bisect_right(b, x) / len(b)) for x in set(a + b)
+    size_a, size_b = len(a), len(b)
+    distance_count = max(
+        abs(bisect_right(a, x) * size_b - bisect_right(b, x) * size_a) for x in set(a + b)
     )
-    log_term = math.log(4 * windows) - math.log(alpha)
-    threshold = math.sqrt(log_term / (2 * len(a))) + math.sqrt(log_term / (2 * len(b)))
-    return {"statistic": distance, "threshold": threshold, "detected": distance > threshold}
+    with localcontext(Context(prec=60)):
+        distance = Decimal(distance_count) / (size_a * size_b)
+        log_term = Decimal(4 * windows).ln() - Decimal.from_float(alpha).ln()
+        threshold = (log_term / (2 * size_a)).sqrt() + (log_term / (2 * size_b)).sqrt()
+        detected = distance > threshold
+    return {"statistic": float(distance), "threshold": float(threshold), "detected": detected}
