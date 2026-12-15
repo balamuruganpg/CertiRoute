@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from certiroute.provenance import content_hash
-from eval.live import summarize_calls
+from eval.live import _settle_token_usage, summarize_calls
 from eval.offline import write_json
 
 # Pinned independently of the files under verification. The digest covers the
@@ -135,13 +135,10 @@ def verify_snapshot(root: Path, expected_sha256: str = LIVE_GSM8K_V1_SHA256) -> 
                 "uncached_input_upper_bound",
             }:
                 cached = usage.get("prompt_tokens_details", {}).get("cached_tokens", 0)
-                if not 0 <= cached <= usage["prompt_tokens"]:
+                priced = _settle_token_usage(usage, prices)
+                if priced is None or not 0 <= cached <= usage["prompt_tokens"]:
                     raise ValueError("Invalid cache usage")
-                cost = (
-                    (usage["prompt_tokens"] - cached) * prices["input"]
-                    + cached * prices["cached_input"]
-                    + usage["completion_tokens"] * prices["output"]
-                ) / 1e6
+                cost = priced[0]
             else:
                 raise ValueError("Unknown cost basis in public snapshot")
             if not math.isclose(cost, attempt["cost_usd"], rel_tol=1e-10, abs_tol=1e-12):

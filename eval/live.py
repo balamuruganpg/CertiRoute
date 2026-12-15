@@ -10,15 +10,14 @@ import sys
 import time
 import uuid
 from codecs import BOM_UTF8, utf_8_decode
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime
-from decimal import MAX_EMAX, MIN_EMIN, Context, Decimal, InvalidOperation, localcontext
 from fractions import Fraction
 from itertools import chain
 from pathlib import Path
-from typing import Any, Self
+from typing import Any
 
 import httpx
 
@@ -30,7 +29,9 @@ from certiroute.providers.openai_compat import (
     iter_sse_data_payloads,
     load_response_json,
 )
+from eval.decimal_amounts import DecimalAmount, JSONFloat, exceeds_cap, total_as_float
 from eval.repeated import quantile
+from eval.token_pricing import recorded_rate, token_dollars
 
 
 def _whole_tokens(value: object) -> int | None:
@@ -45,24 +46,13 @@ def _whole_tokens(value: object) -> int | None:
         return value if value >= 0 else None
     if not math.isfinite(value) or not value.is_integer() or value < 0 or value > 2**53:
         return None
-    return int(value)
-
-
-def _token_dollars(numerator: int | Fraction) -> float | None:
-    """Dollars for a per-million token product.
-
-    A positive product above every finite float is stored as the largest one.
-    That dollar still exceeds any hold the journal can reserve.
-    """
-    try:
-        cost = float(numerator / 1_000_000)
-    except OverflowError:
-        if numerator <= 0:
+    if isinstance(value, JSONFloat):
+        exact = value.exact
+        if exact.negative or exact.adjusted + 1 < len(exact.digits):
             return None
-        return sys.float_info.max
-    if not math.isfinite(cost):
-        return None
-    return cost
+        count = int(exact.digits.ljust(exact.adjusted + 1, "0"))
+        return count if count <= 2**53 else None
+    return int(value)
 
 
 def _settle_token_usage(
@@ -91,12 +81,9 @@ def _settle_token_usage(
     if any(isinstance(rate, float) and not math.isfinite(rate) for rate in rates):
         return None
     # Round only the final amount, as for the reservation.
-    input_price, cached_price, output_price = (
-        Fraction(str(rate)) if isinstance(rate, float) else rate for rate in rates
-    )
+    input_price, cached_price, output_price = map(recorded_rate, rates)
     basis = "uncached_input_upper_bound"
     output_product = completion * output_price
-    cost: float | None
     if cached is None:
         # The cheapest cache split bounds every possible split from below.
         minimum_product = prompt * min(input_price, cached_price) + output_product
@@ -106,10 +93,11 @@ def _settle_token_usage(
     else:
         if raw_cache is not None and "cached_input" in spec:
             basis = "actual_usage_times_recorded_cache_prices"
-        cost = _token_dollars(
-            (prompt - cached) * input_price + cached * cached_price + output_product
-        )
-        if cost is None:
+        try:
+            cost = token_dollars(
+                (prompt - cached) * input_price + cached * cached_price + output_product
+            )
+        except OverflowError:
             return None
     stored = dict(usage)
     stored["prompt_tokens"] = prompt
@@ -161,35 +149,32 @@ def reservation_usd(messages: object, max_tokens: int, prices: dict[str, Any]) -
     ):
         return 1.10 * (input_bound * input_rate + max_tokens * output_rate) / 1e6
     # Use the recorded decimal rates and round only the final journal amount.
-    input_price = Fraction(str(input_rate)) if isinstance(input_rate, float) else input_rate
-    output_price = Fraction(str(output_rate)) if isinstance(output_rate, float) else output_rate
+    input_price = recorded_rate(input_rate)
+    output_price = recorded_rate(output_rate)
     base = input_bound * input_price + max_tokens * output_price
     return float(Fraction("1.10") * base / 1_000_000)
 
 
-class _NegativeUnderflow(float):
-    """A negative JSON number that rounded to zero."""
-
-
 def _parse_metered_float(token: str) -> float:
-    value = float(token)
-    if value == 0 and token.startswith("-"):
-        significand = token.lower().partition("e")[0]
-        if significand.strip("-0."):
-            return _NegativeUnderflow(value)
-    return value
+    # The JSON token is finite even if its closest float overflows.
+    return JSONFloat(token, saturate=True)
 
 
 def _reported_dollars(value: object) -> float | None:
     """Finite, non-negative provider dollars.
 
-    A positive integer above every finite float is the largest finite dollar.
+    A positive number that overflows to float is billed at the largest finite dollar.
     Booleans, negatives, NaN, and infinities are not charges.
     """
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    if value < 0 or isinstance(value, _NegativeUnderflow):
+    if value < 0:
         return None
+    if isinstance(value, JSONFloat):
+        if value.overflowed:
+            return sys.float_info.max
+        # Keep the original decimal for settlement when the float view is in range.
+        return None if value.exact.negative else value
     try:
         amount = float(value)
     except OverflowError:
@@ -459,9 +444,7 @@ def _placeholder_usage_array(document: object, spec: dict[str, Any]) -> bool:
     return saw_usage
 
 
-def _has_usage_document(
-    document: object, spec: dict[str, Any], *, nested: bool = True
-) -> bool:
+def _has_usage_document(document: object, spec: dict[str, Any], *, nested: bool = True) -> bool:
     return any(
         "usage" in payload and not _usage_placeholder(payload["usage"], spec)
         for payload in iter_json_objects(document, nested=nested)
@@ -860,17 +843,6 @@ def _parse_journal_int(text: str) -> int | None:
         return None
 
 
-class _JournalFloat(float):
-    """Keep the JSON number token available for exact dollar comparisons."""
-
-    token: str
-
-    def __new__(cls, token: str) -> Self:
-        value = super().__new__(cls, token)
-        value.token = token
-        return value
-
-
 def _later_journal_line_parses(lines: list[bytes]) -> bool:
     for line in lines:
         try:
@@ -910,7 +882,7 @@ def _split_journal(raw: bytes) -> tuple[list[Any], int]:
                 raise json.JSONDecodeError("Blank journal line", text, 0)
             return events, prefix_len
         try:
-            event = json.loads(text, parse_int=_parse_journal_int, parse_float=_JournalFloat)
+            event = json.loads(text, parse_int=_parse_journal_int, parse_float=JSONFloat)
         except json.JSONDecodeError:
             if _later_journal_line_parses(lines[index + 1 :]):
                 raise
@@ -929,7 +901,7 @@ def _is_orphan_recovery(event: dict[str, Any]) -> bool:
     return event.get("recovered") == _ORPHAN_RECOVERY and event.get("orphan_recovery") is not False
 
 
-def _journal_usd(value: object) -> Decimal | None:
+def _journal_usd(value: object) -> DecimalAmount | None:
     """Finite, non-negative dollars. Booleans and other JSON types are not amounts."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
@@ -939,35 +911,13 @@ def _journal_usd(value: object) -> Decimal | None:
         return None
     if not math.isfinite(amount) or amount < 0:
         return None
-    try:
-        exact = Decimal(value.token if isinstance(value, _JournalFloat) else str(value))
-    except InvalidOperation:
-        return None
-    return exact if exact >= 0 else None
-
-
-def _decimal_total_usd(amounts: Iterable[float]) -> Fraction:
-    return sum((Fraction(str(usd)) for usd in amounts), Fraction(0))
-
-
-def _exceeds_cap(amounts: Iterable[Decimal], limit: float) -> bool:
-    """Subtract journal amounts exactly until the remaining charges fit or exceed the cap."""
-    charges = sorted(amounts, reverse=True)
-    remaining = Decimal(str(float(limit)))
-    count_digits = len(str(len(charges)))
-    with localcontext(Context(Emin=MIN_EMIN, Emax=MAX_EMAX)) as context:
-        for charge in charges:
-            if charge > remaining:
-                return True
-            # The tail fits if even its largest value times the count is too small.
-            # This also avoids aligning decimals whose exponents are far apart.
-            if not charge or remaining.adjusted() - charge.adjusted() > count_digits:
-                return False
-            exponent = min(remaining.as_tuple().exponent, charge.as_tuple().exponent)
-            assert isinstance(exponent, int)
-            context.prec = remaining.adjusted() - exponent + 1
-            remaining -= charge
-    return False
+    if isinstance(value, JSONFloat):
+        if value.overflowed:
+            return None
+        exact = value.exact
+    else:
+        exact = DecimalAmount(str(value))
+    return None if exact.negative else exact
 
 
 def _quarantine_torn_tail(path: Path, raw: bytes, prefix_len: int) -> None:
@@ -1024,10 +974,10 @@ class Budget:
         self.run_limit = run_limit
         self.path, self.limit = path, limit
         self.entries: dict[str, float] = {}
-        self._exact_entries: dict[str, Decimal] = {}
+        self._exact_entries: dict[str, DecimalAmount] = {}
         self.settled: set[str] = set()
         self.halted = False
-        self._reserves: dict[str, tuple[Decimal, dict[str, Any]]] = {}
+        self._reserves: dict[str, tuple[DecimalAmount, dict[str, Any]]] = {}
         self._settle_event: dict[str, dict[str, Any]] = {}
         if path.exists():
             raw = path.read_bytes()
@@ -1055,14 +1005,18 @@ class Budget:
         self._opening_ids = frozenset(self.entries) if run_limit is not None else frozenset()
 
     def _note_reserve(
-        self, replayed: dict[str, Decimal], ident: str, usd: Decimal, event: dict[str, Any]
+        self,
+        replayed: dict[str, DecimalAmount],
+        ident: str,
+        usd: DecimalAmount,
+        event: dict[str, Any],
     ) -> None:
         """Record a hold. A later line cannot replace a settled charge with less.
 
         Exact zero is not a hold. A positive token that underflows to float zero
         still anchors a later settlement, which may itself be above the hold.
         """
-        if usd <= 0:
+        if not usd.digits:
             return
         if ident in self.settled:
             if usd > replayed[ident]:
@@ -1074,7 +1028,11 @@ class Budget:
             self._reserves[ident] = (usd, event)
 
     def _note_settle(
-        self, replayed: dict[str, Decimal], ident: str, usd: Decimal, event: dict[str, Any]
+        self,
+        replayed: dict[str, DecimalAmount],
+        ident: str,
+        usd: DecimalAmount,
+        event: dict[str, Any],
     ) -> None:
         """Apply the first settlement. Do not let a later object lower it.
 
@@ -1085,10 +1043,10 @@ class Budget:
         recovery = _is_orphan_recovery(event)
         if previous is None or (_is_orphan_recovery(previous) and not recovery):
             self.settled.add(ident)
-        elif usd <= replayed[ident]:
+        elif usd > replayed[ident]:
+            self.halted = self.halted or event.get("reservation_exceeded") is True
+        else:
             return
-        elif event.get("reservation_exceeded") is True:
-            self.halted = True
         hold, _ = self._reserves[ident]
         self.halted = self.halted or usd > hold
         replayed[ident] = usd
@@ -1114,32 +1072,38 @@ class Budget:
                 "recovered": _ORPHAN_RECOVERY,
             }
             # Write the exact hold as a JSON number so recovery cannot introduce an overage.
-            fields = json.dumps(event, allow_nan=False)
-            self._append_line(f'{fields[:-1]}, "usd": {hold}}}')
+            self._append_amount(event, hold.token.upper())
             self.settled.add(ident)
             self._settle_event[ident] = {**event, "usd": hold}
 
     @property
     def charged(self) -> float:
+        if any(
+            not amount.round_trips(self.entries[ident])
+            for ident, amount in self._exact_entries.items()
+        ):
+            # A float entry can lose digits, including an entire subnormal charge.
+            return total_as_float(self._exact_entries.values())
+
         amounts = self.entries.values()
-        total = _decimal_total_usd(amounts)
-        # Report exact journal decimals when the public float can round-trip them.
+        total = sum((Fraction(str(usd)) for usd in amounts), Fraction(0))
         try:
             reported = float(total)
-        except OverflowError:
-            pass
-        else:
             if Fraction(str(reported)) == total:
                 return reported
-        # Keep binary float summation for totals without an exact decimal round trip.
-        try:
+            # Preserve binary rounding for float inputs when the decimal total cannot round-trip.
             return math.fsum(amounts)
         except OverflowError:
-            # Entries are non-negative, so overflow means the budget is exhausted.
             return math.inf
 
     def append(self, event: dict[str, Any]) -> None:
         self._append_line(json.dumps(event, allow_nan=False))
+
+    def _append_amount(self, event: dict[str, Any], token: str) -> None:
+        fields = json.dumps(
+            {key: value for key, value in event.items() if key != "usd"}, allow_nan=False
+        )
+        self._append_line(f'{fields[:-1]}, "usd": {token}}}')
 
     def _append_line(self, line: str) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -1157,9 +1121,9 @@ class Budget:
         if self.halted:
             raise ValueError("Live budget halted after an unexpected provider charge")
         amount = _journal_usd(usd)
-        if amount is None or amount <= 0:
+        if amount is None or not amount.digits:
             raise ValueError("Invalid reservation")
-        if _exceeds_cap(chain(self._exact_entries.values(), (amount,)), self.limit):
+        if exceeds_cap(chain(self._exact_entries.values(), (amount,)), self.limit):
             raise ValueError("Live budget exhausted before sending request")
         if self.run_limit is not None:
             run_entries = (
@@ -1167,10 +1131,14 @@ class Budget:
                 for ident, charge in self._exact_entries.items()
                 if ident not in self._opening_ids
             )
-            if _exceeds_cap(chain(run_entries, (amount,)), self.run_limit):
+            if exceeds_cap(chain(run_entries, (amount,)), self.run_limit):
                 raise ValueError("Pilot budget exhausted before sending request")
         ident = uuid.uuid4().hex
-        self.append({**metadata, "event": "reserve", "id": ident, "usd": usd})
+        event = {**metadata, "event": "reserve", "id": ident, "usd": usd}
+        if isinstance(usd, JSONFloat):
+            self._append_amount(event, amount.token)
+        else:
+            self.append(event)
         self._exact_entries[ident] = amount
         self.entries[ident] = float(amount)
         return ident
@@ -1182,14 +1150,14 @@ class Budget:
         exceeded = amount > self._exact_entries[ident]
         if metadata.get("recovered") == _ORPHAN_RECOVERY:
             metadata = {**metadata, "orphan_recovery": False}
-        self.append(
+        self._append_amount(
             {
                 **metadata,
                 "event": "settle",
                 "id": ident,
-                "usd": usd,
                 "reservation_exceeded": exceeded,
-            }
+            },
+            amount.token,
         )
         self._exact_entries[ident] = amount
         self.entries[ident] = float(amount)

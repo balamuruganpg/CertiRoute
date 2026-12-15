@@ -13,6 +13,7 @@ from certiroute.calibration.artifact import CalibrationRow
 from certiroute.config import ConfigModel, GatewayConfig
 from certiroute.provenance import overlaps, prompt_signature
 from certiroute.router.scope import in_calibrated_scope, with_generation_defaults
+from eval.token_pricing import recorded_rate, token_dollars
 
 
 class TokenCounts(ConfigModel):
@@ -51,10 +52,10 @@ class TokenPrice(ConfigModel):
     output_per_million: float = Field(ge=0)
 
     def cost(self, usage: TokenCounts) -> float:
-        return (
-            usage.prompt_tokens * self.input_per_million
-            + usage.completion_tokens * self.output_per_million
-        ) / 1_000_000
+        return token_dollars(
+            usage.prompt_tokens * recorded_rate(self.input_per_million)
+            + usage.completion_tokens * recorded_rate(self.output_per_million)
+        )
 
 
 def last_integer(output: str) -> str | None:
