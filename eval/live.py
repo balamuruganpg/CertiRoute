@@ -14,7 +14,7 @@ from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime
-from decimal import Decimal, InvalidOperation
+from decimal import MAX_EMAX, MIN_EMIN, Context, Decimal, InvalidOperation, localcontext
 from fractions import Fraction
 from itertools import chain
 from pathlib import Path
@@ -96,11 +96,13 @@ def _settle_token_usage(
     )
     basis = "uncached_input_upper_bound"
     output_product = completion * output_price
+    cost: float | None
     if cached is None:
         # The cheapest cache split bounds every possible split from below.
-        cost = _token_dollars(prompt * min(input_price, cached_price) + output_product)
-        if cost != sys.float_info.max:
+        minimum_product = prompt * min(input_price, cached_price) + output_product
+        if minimum_product <= int(sys.float_info.max) * 1_000_000:
             return None
+        cost = sys.float_info.max
     else:
         if raw_cache is not None and "cached_input" in spec:
             basis = "actual_usage_times_recorded_cache_prices"
@@ -165,6 +167,19 @@ def reservation_usd(messages: object, max_tokens: int, prices: dict[str, Any]) -
     return float(Fraction("1.10") * base / 1_000_000)
 
 
+class _NegativeUnderflow(float):
+    """A negative JSON number that rounded to zero."""
+
+
+def _parse_metered_float(token: str) -> float:
+    value = float(token)
+    if value == 0 and token.startswith("-"):
+        significand = token.lower().partition("e")[0]
+        if significand.strip("-0."):
+            return _NegativeUnderflow(value)
+    return value
+
+
 def _reported_dollars(value: object) -> float | None:
     """Finite, non-negative provider dollars.
 
@@ -173,7 +188,7 @@ def _reported_dollars(value: object) -> float | None:
     """
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    if value < 0:
+    if value < 0 or isinstance(value, _NegativeUnderflow):
         return None
     try:
         amount = float(value)
@@ -259,7 +274,7 @@ def _record_sse_response(
         try:
             text = data.decode("utf-8")
             has_data = has_data or bool(text)
-            documents.append(load_response_json(text))
+            documents.append(load_response_json(text, parse_float=_parse_metered_float))
         except (ValueError, RecursionError):
             continue
     _price_embedded_usage(event, documents, spec, host, nested=nested)
@@ -457,7 +472,7 @@ def _bound_incomplete_429(
     fragment: str, decoder: json.JSONDecoder, error_pos: int, has_usage: bool, spec: dict[str, Any]
 ) -> tuple[int, bool] | None:
     """Find the first extension outside complete JSON documents."""
-    documents = iter_json_document_spans(fragment)
+    documents = iter_json_document_spans(fragment, parse_float=_parse_metered_float)
     document = None
     for line in _SSE_LINE_START.finditer(fragment):
         field_start = line.end()
@@ -481,7 +496,7 @@ def _bound_incomplete_429(
 def _classify_429_prefix(text: str, spec: dict[str, Any], *, framed: bool) -> bool | str | None:
     """Classify a prefix as SSE, raw JSON, bounded raw JSON, or still ambiguous."""
     text = text.rstrip(" \t\r\n")
-    decoder = json.JSONDecoder()
+    decoder = json.JSONDecoder(parse_float=_parse_metered_float)
     index = 0
     has_usage = False
     adjacent = False
@@ -536,7 +551,8 @@ def _classify_429_prefix(text: str, spec: dict[str, Any], *, framed: bool) -> bo
             ):
                 # JSON recovery can still read a closed document inside an open container.
                 if (has_usage and container_boundary) or any(
-                    _has_usage_document(item, spec) for item in iter_json_documents(fragment)
+                    _has_usage_document(item, spec)
+                    for item in iter_json_documents(fragment, parse_float=_parse_metered_float)
                 ):
                     return False
                 return True if framed else sse
@@ -565,7 +581,8 @@ def _classify_429_prefix(text: str, spec: dict[str, Any], *, framed: bool) -> bo
         if adjacent and text[index] not in '[{"' and not isinstance(value, (dict, list, str)):
             if (
                 has_usage
-                and type(value) in (int, float)
+                and isinstance(value, (int, float))
+                and not isinstance(value, bool)
                 and re.fullmatch(r"\.|[eE][+-]?", text[end:]) is not None
             ):
                 return False
@@ -584,7 +601,7 @@ def _json_field_suffix(
     """Read past JSON-looking prefixes and track separators in metadata."""
     name, colon, value = line.partition(b":")
     text = name.decode("utf-8") + (colon + value).decode("utf-8", "surrogateescape")
-    decoder = json.JSONDecoder()
+    decoder = json.JSONDecoder(parse_float=_parse_metered_float)
     suffix = text
     adjacent: set[str] = set()
     first = True
@@ -802,7 +819,7 @@ def _record_response(
         )
     # An interrupted read can still have received the entire JSON object.
     try:
-        payload = load_response_json(received)
+        payload = load_response_json(received, parse_float=_parse_metered_float)
     except (ValueError, RecursionError):
         payload = None
         complete = False
@@ -828,7 +845,7 @@ def _record_response(
                     text, _ = utf_8_decode(received, "strict", False)
                 except UnicodeDecodeError as exc:
                     text = received[: exc.start].decode("utf-8")
-            documents = iter_json_documents(text)
+            documents = iter_json_documents(text, parse_float=_parse_metered_float)
         except (ValueError, RecursionError):
             return complete
     _price_embedded_usage(event, documents, spec, host, nested=rate_limited)
@@ -912,7 +929,7 @@ def _is_orphan_recovery(event: dict[str, Any]) -> bool:
     return event.get("recovered") == _ORPHAN_RECOVERY and event.get("orphan_recovery") is not False
 
 
-def _journal_usd(value: object) -> float | None:
+def _journal_usd(value: object) -> Decimal | None:
     """Finite, non-negative dollars. Booleans and other JSON types are not amounts."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
@@ -922,27 +939,35 @@ def _journal_usd(value: object) -> float | None:
         return None
     if not math.isfinite(amount) or amount < 0:
         return None
-    return amount
-
-
-def _replay_journal_usd(value: object) -> Decimal | None:
-    if _journal_usd(value) is None:
-        return None
-    assert isinstance(value, (int, float))
     try:
-        amount = Decimal(value.token if isinstance(value, _JournalFloat) else value)
+        exact = Decimal(value.token if isinstance(value, _JournalFloat) else str(value))
     except InvalidOperation:
         return None
-    return amount if amount >= 0 else None
+    return exact if exact >= 0 else None
 
 
 def _decimal_total_usd(amounts: Iterable[float]) -> Fraction:
     return sum((Fraction(str(usd)) for usd in amounts), Fraction(0))
 
 
-def _exceeds_cap(amounts: Iterable[float], limit: float) -> bool:
-    # Compare journal decimals directly so binary rounding cannot affect admission.
-    return _decimal_total_usd(amounts) > Fraction(str(float(limit)))
+def _exceeds_cap(amounts: Iterable[Decimal], limit: float) -> bool:
+    """Subtract journal amounts exactly until the remaining charges fit or exceed the cap."""
+    charges = sorted(amounts, reverse=True)
+    remaining = Decimal(str(float(limit)))
+    count_digits = len(str(len(charges)))
+    with localcontext(Context(Emin=MIN_EMIN, Emax=MAX_EMAX)) as context:
+        for charge in charges:
+            if charge > remaining:
+                return True
+            # The tail fits if even its largest value times the count is too small.
+            # This also avoids aligning decimals whose exponents are far apart.
+            if not charge or remaining.adjusted() - charge.adjusted() > count_digits:
+                return False
+            exponent = min(remaining.as_tuple().exponent, charge.as_tuple().exponent)
+            assert isinstance(exponent, int)
+            context.prec = remaining.adjusted() - exponent + 1
+            remaining -= charge
+    return False
 
 
 def _quarantine_torn_tail(path: Path, raw: bytes, prefix_len: int) -> None:
@@ -999,6 +1024,7 @@ class Budget:
         self.run_limit = run_limit
         self.path, self.limit = path, limit
         self.entries: dict[str, float] = {}
+        self._exact_entries: dict[str, Decimal] = {}
         self.settled: set[str] = set()
         self.halted = False
         self._reserves: dict[str, tuple[Decimal, dict[str, Any]]] = {}
@@ -1008,7 +1034,7 @@ class Budget:
             events, prefix_len = _split_journal(raw)
             if prefix_len != len(raw):
                 _quarantine_torn_tail(path, raw, prefix_len)
-            replayed: dict[str, Decimal] = {}
+            replayed = self._exact_entries
             for event in events:
                 kind = event.get("event")
                 if kind not in ("reserve", "settle"):
@@ -1016,7 +1042,7 @@ class Budget:
                 ident = event.get("id")
                 if not isinstance(ident, str) or not ident.strip():
                     continue
-                usd = _replay_journal_usd(event.get("usd"))
+                usd = _journal_usd(event.get("usd"))
                 if usd is None:
                     continue
                 if kind == "reserve":
@@ -1133,24 +1159,27 @@ class Budget:
         amount = _journal_usd(usd)
         if amount is None or amount <= 0:
             raise ValueError("Invalid reservation")
-        if _exceeds_cap(chain(self.entries.values(), (amount,)), self.limit):
+        if _exceeds_cap(chain(self._exact_entries.values(), (amount,)), self.limit):
             raise ValueError("Live budget exhausted before sending request")
         if self.run_limit is not None:
             run_entries = (
-                charge for ident, charge in self.entries.items() if ident not in self._opening_ids
+                charge
+                for ident, charge in self._exact_entries.items()
+                if ident not in self._opening_ids
             )
             if _exceeds_cap(chain(run_entries, (amount,)), self.run_limit):
                 raise ValueError("Pilot budget exhausted before sending request")
         ident = uuid.uuid4().hex
         self.append({**metadata, "event": "reserve", "id": ident, "usd": usd})
-        self.entries[ident] = amount
+        self._exact_entries[ident] = amount
+        self.entries[ident] = float(amount)
         return ident
 
     def settle(self, ident: str, usd: float, metadata: dict[str, Any]) -> None:
         amount = _journal_usd(usd)
         if ident not in self.entries or ident in self.settled or amount is None:
             raise ValueError("Invalid settlement")
-        exceeded = amount > self.entries[ident]
+        exceeded = amount > self._exact_entries[ident]
         if metadata.get("recovered") == _ORPHAN_RECOVERY:
             metadata = {**metadata, "orphan_recovery": False}
         self.append(
@@ -1162,7 +1191,8 @@ class Budget:
                 "reservation_exceeded": exceeded,
             }
         )
-        self.entries[ident] = amount
+        self._exact_entries[ident] = amount
+        self.entries[ident] = float(amount)
         self.settled.add(ident)
         if exceeded:
             self.halted = True

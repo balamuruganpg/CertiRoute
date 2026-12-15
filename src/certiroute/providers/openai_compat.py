@@ -4,7 +4,8 @@ import asyncio
 import json
 import math
 from codecs import BOM_UTF8, utf_8_decode
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
+from functools import partial
 from json import JSONDecodeError
 from typing import cast
 
@@ -21,8 +22,8 @@ def _chat_completions_url(base_url: object) -> str:
     return str(url.copy_with(path=path, fragment=None))
 
 
-def _reject_nonfinite_float(text: str) -> float:
-    value = float(text)
+def _reject_nonfinite_float(text: str, parse_float: Callable[[str], float]) -> float:
+    value = parse_float(text)
     if not math.isfinite(value):
         raise JSONDecodeError("Non-finite number", text, 0)
     return value
@@ -32,11 +33,13 @@ def _reject_nonfinite_token(text: str) -> float:
     raise JSONDecodeError("Non-finite number", text, 0)
 
 
-def load_response_json(text: str | bytes | bytearray) -> object:
+def load_response_json(
+    text: str | bytes | bytearray, *, parse_float: Callable[[str], float] = float
+) -> object:
     """Parse response JSON with finite numbers only."""
     return json.loads(
         text,
-        parse_float=_reject_nonfinite_float,
+        parse_float=partial(_reject_nonfinite_float, parse_float=parse_float),
         parse_constant=_reject_nonfinite_token,
     )
 
@@ -67,19 +70,21 @@ def iter_sse_data_payloads(body: bytes | bytearray, *, allow_eof: bool = False) 
         yield b"\n".join(data_lines)
 
 
-def iter_json_documents(text: str) -> list[object]:
+def iter_json_documents(text: str, *, parse_float: Callable[[str], float] = float) -> list[object]:
     """Complete JSON values in a body that is not one JSON document.
 
     Concatenated objects are included. A truncated value is skipped; this
     does not guess a number that was cut off.
     """
-    return [value for _, _, value in iter_json_document_spans(text)]
+    return [value for _, _, value in iter_json_document_spans(text, parse_float=parse_float)]
 
 
-def iter_json_document_spans(text: str) -> Iterator[tuple[int, int, object]]:
+def iter_json_document_spans(
+    text: str, *, parse_float: Callable[[str], float] = float
+) -> Iterator[tuple[int, int, object]]:
     """Yield complete JSON values with their start and end offsets."""
     decoder = json.JSONDecoder(
-        parse_float=_reject_nonfinite_float,
+        parse_float=partial(_reject_nonfinite_float, parse_float=parse_float),
         parse_constant=_reject_nonfinite_token,
     )
     index = len(text) - len(text.lstrip())
