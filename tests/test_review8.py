@@ -2144,11 +2144,14 @@ def test_huge_whole_token_count_is_priced_and_ticks_still_win(tmp_path):
 def test_cap_uses_same_sum_as_replayed_journal(tmp_path):
     path = tmp_path / "budget.jsonl"
     budget = Budget(path, 1)
+    tiny_hold = 2**-54
     budget.reserve(0.75, {})
-    budget.reserve(2**-54, {})
+    budget.reserve(tiny_hold, {})
     with pytest.raises(ValueError, match="exhausted"):
         budget.reserve(0.25 + 2**-53, {})
-    assert Budget(path, 1).charged == budget.charged == 0.75
+    # The journal's decimal spelling of tiny_hold puts the total just above the midpoint.
+    expected = float(Decimal("0.75") + Decimal(str(tiny_hold)))
+    assert Budget(path, 1).charged == budget.charged == expected
 
 
 def test_run_cap_accepts_exact_total_with_prior_spend(tmp_path):

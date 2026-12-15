@@ -15,6 +15,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from fractions import Fraction
+from functools import partial
 from itertools import chain
 from pathlib import Path
 from typing import Any
@@ -29,7 +30,14 @@ from certiroute.providers.openai_compat import (
     iter_sse_data_payloads,
     load_response_json,
 )
-from eval.decimal_amounts import DecimalAmount, JSONFloat, exceeds_cap, total_as_float
+from eval.decimal_amounts import (
+    DecimalAmount,
+    JSONFloat,
+    exact_dollars,
+    exceeds_cap,
+    parse_json_int,
+    total_as_float,
+)
 from eval.repeated import quantile
 from eval.token_pricing import recorded_rate, token_dollars
 
@@ -93,10 +101,9 @@ def _settle_token_usage(
     else:
         if raw_cache is not None and "cached_input" in spec:
             basis = "actual_usage_times_recorded_cache_prices"
+        product = (prompt - cached) * input_price + cached * cached_price + output_product
         try:
-            cost = token_dollars(
-                (prompt - cached) * input_price + cached * cached_price + output_product
-            )
+            cost = token_dollars(product, retain_exact=True)
         except OverflowError:
             return None
     stored = dict(usage)
@@ -148,16 +155,31 @@ def reservation_usd(messages: object, max_tokens: int, prices: dict[str, Any]) -
         isinstance(rate, float) and not math.isfinite(rate) for rate in (input_rate, output_rate)
     ):
         return 1.10 * (input_bound * input_rate + max_tokens * output_rate) / 1e6
-    # Use the recorded decimal rates and round only the final journal amount.
+    # Retain the original decimal through admission and settlement.
     input_price = recorded_rate(input_rate)
     output_price = recorded_rate(output_rate)
     base = input_bound * input_price + max_tokens * output_price
-    return float(Fraction("1.10") * base / 1_000_000)
+    return exact_dollars(Fraction("1.10") * base / 1_000_000)
 
 
 def _parse_metered_float(token: str) -> float:
     # The JSON token is finite even if its closest float overflows.
     return JSONFloat(token, saturate=True)
+
+
+_parse_metered_int = partial(parse_json_int, saturate=True)
+_metered_decoder = partial(
+    json.JSONDecoder, parse_float=_parse_metered_float, parse_int=_parse_metered_int
+)
+_load_metered_json = partial(
+    load_response_json, parse_float=_parse_metered_float, parse_int=_parse_metered_int
+)
+_metered_documents = partial(
+    iter_json_documents, parse_float=_parse_metered_float, parse_int=_parse_metered_int
+)
+_metered_document_spans = partial(
+    iter_json_document_spans, parse_float=_parse_metered_float, parse_int=_parse_metered_int
+)
 
 
 def _reported_dollars(value: object) -> float | None:
@@ -182,6 +204,12 @@ def _reported_dollars(value: object) -> float | None:
     if not math.isfinite(amount):
         return None
     return amount
+
+
+def _xai_reported_dollars(ticks: object) -> float | None:
+    if type(ticks) is int and 0 <= ticks <= 10**15:
+        return ticks / 1e10
+    return None
 
 
 def _apply_usage_price(
@@ -213,13 +241,13 @@ def _apply_usage_price(
             )
             if event["usage"] is None:
                 event["usage"] = dict(usage)
-    ticks = usage.get("cost_in_usd_ticks")
-    if host == "api.x.ai" and type(ticks) is int and 0 <= ticks <= 10**15:
-        event.update(
-            cost_usd=ticks / 1e10,
-            cost_known=True,
-            cost_basis="xai_reported_usd_ticks",
-        )
+    if host == "api.x.ai":
+        ticks = usage.get("cost_in_usd_ticks")
+        billed = _xai_reported_dollars(ticks)
+        if billed is not None:
+            event.update(cost_usd=billed, cost_known=True, cost_basis="xai_reported_usd_ticks")
+            if event["usage"] is None:
+                event["cost_in_usd_ticks"] = ticks
 
 
 def _price_embedded_usage(
@@ -259,7 +287,7 @@ def _record_sse_response(
         try:
             text = data.decode("utf-8")
             has_data = has_data or bool(text)
-            documents.append(load_response_json(text, parse_float=_parse_metered_float))
+            documents.append(_load_metered_json(text))
         except (ValueError, RecursionError):
             continue
     _price_embedded_usage(event, documents, spec, host, nested=nested)
@@ -268,7 +296,7 @@ def _record_sse_response(
 
 def _has_json_scalar_sequence(line: bytes | bytearray, *, json_follows: bool) -> bool:
     """Recognize leading scalars separated by spaces before a JSON document."""
-    decoder = json.JSONDecoder()
+    decoder = _metered_decoder()
     text = line.decode("utf-8").rstrip(" \t")
     separator = re.compile(r"[ \t]+")
     index = scalars = 0
@@ -280,9 +308,9 @@ def _has_json_scalar_sequence(line: bytes | bytearray, *, json_follows: bool) ->
             fragment = text[index:]
             if scalars and fragment.startswith("[") and _closed_bracket_label_end(fragment) is None:
                 # An open array can still contain a complete structured document.
-                return any(isinstance(item, (dict, list)) for item in iter_json_documents(fragment))
+                return any(isinstance(item, (dict, list)) for item in _metered_documents(fragment))
             return False
-        load_response_json(text[index:end])
+        _load_metered_json(text[index:end])
         if isinstance(value, (dict, list)):
             has_structure = True
         else:
@@ -412,8 +440,7 @@ def _provider_reported_charge(usage: dict[str, Any]) -> bool:
     """True for a cost ``_apply_usage_price`` can record without token counts."""
     if _reported_dollars(usage.get("cost")) is not None:
         return True
-    ticks = usage.get("cost_in_usd_ticks")
-    return type(ticks) is int and 0 <= ticks <= 10**15
+    return _xai_reported_dollars(usage.get("cost_in_usd_ticks")) is not None
 
 
 def _usage_placeholder(value: object, spec: dict[str, Any] = _TOKEN_PRICE_PROBE) -> bool:
@@ -455,7 +482,7 @@ def _bound_incomplete_429(
     fragment: str, decoder: json.JSONDecoder, error_pos: int, has_usage: bool, spec: dict[str, Any]
 ) -> tuple[int, bool] | None:
     """Find the first extension outside complete JSON documents."""
-    documents = iter_json_document_spans(fragment, parse_float=_parse_metered_float)
+    documents = _metered_document_spans(fragment)
     document = None
     for line in _SSE_LINE_START.finditer(fragment):
         field_start = line.end()
@@ -479,7 +506,7 @@ def _bound_incomplete_429(
 def _classify_429_prefix(text: str, spec: dict[str, Any], *, framed: bool) -> bool | str | None:
     """Classify a prefix as SSE, raw JSON, bounded raw JSON, or still ambiguous."""
     text = text.rstrip(" \t\r\n")
-    decoder = json.JSONDecoder(parse_float=_parse_metered_float)
+    decoder = _metered_decoder()
     index = 0
     has_usage = False
     adjacent = False
@@ -534,8 +561,7 @@ def _classify_429_prefix(text: str, spec: dict[str, Any], *, framed: bool) -> bo
             ):
                 # JSON recovery can still read a closed document inside an open container.
                 if (has_usage and container_boundary) or any(
-                    _has_usage_document(item, spec)
-                    for item in iter_json_documents(fragment, parse_float=_parse_metered_float)
+                    _has_usage_document(item, spec) for item in _metered_documents(fragment)
                 ):
                     return False
                 return True if framed else sse
@@ -552,7 +578,7 @@ def _classify_429_prefix(text: str, spec: dict[str, Any], *, framed: bool) -> bo
             ):
                 return False
             return sse
-        load_response_json(text[index:end])
+        _load_metered_json(text[index:end])
         has_usage = has_usage or _has_usage_document(value, spec)
         if end == len(text):
             return False if has_usage else sse
@@ -584,7 +610,7 @@ def _json_field_suffix(
     """Read past JSON-looking prefixes and track separators in metadata."""
     name, colon, value = line.partition(b":")
     text = name.decode("utf-8") + (colon + value).decode("utf-8", "surrogateescape")
-    decoder = json.JSONDecoder(parse_float=_parse_metered_float)
+    decoder = _metered_decoder()
     suffix = text
     adjacent: set[str] = set()
     first = True
@@ -614,7 +640,7 @@ def _json_field_suffix(
             internal_colon = internal_colon or ":" in suffix[:end]
         else:
             if first:
-                load_response_json(suffix[:end].encode("utf-8"))
+                _load_metered_json(suffix[:end].encode("utf-8"))
             internal_colon = internal_colon or (
                 include_json_colons and ":" in suffix[:end]
                 if rate_limited
@@ -690,7 +716,7 @@ def _classify_response_body(
         if b":" in first_line or not json_follows:
             return True
         try:
-            load_response_json(first_line)
+            _load_metered_json(first_line)
         except (ValueError, RecursionError):
             return True
         if rate_limited and following:
@@ -802,7 +828,7 @@ def _record_response(
         )
     # An interrupted read can still have received the entire JSON object.
     try:
-        payload = load_response_json(received, parse_float=_parse_metered_float)
+        payload = _load_metered_json(received)
     except (ValueError, RecursionError):
         payload = None
         complete = False
@@ -828,7 +854,7 @@ def _record_response(
                     text, _ = utf_8_decode(received, "strict", False)
                 except UnicodeDecodeError as exc:
                     text = received[: exc.start].decode("utf-8")
-            documents = iter_json_documents(text, parse_float=_parse_metered_float)
+            documents = _metered_documents(text)
         except (ValueError, RecursionError):
             return complete
     _price_embedded_usage(event, documents, spec, host, nested=rate_limited)
@@ -1078,23 +1104,7 @@ class Budget:
 
     @property
     def charged(self) -> float:
-        if any(
-            not amount.round_trips(self.entries[ident])
-            for ident, amount in self._exact_entries.items()
-        ):
-            # A float entry can lose digits, including an entire subnormal charge.
-            return total_as_float(self._exact_entries.values())
-
-        amounts = self.entries.values()
-        total = sum((Fraction(str(usd)) for usd in amounts), Fraction(0))
-        try:
-            reported = float(total)
-            if Fraction(str(reported)) == total:
-                return reported
-            # Preserve binary rounding for float inputs when the decimal total cannot round-trip.
-            return math.fsum(amounts)
-        except OverflowError:
-            return math.inf
+        return total_as_float(self._exact_entries.values())
 
     def append(self, event: dict[str, Any]) -> None:
         self._append_line(json.dumps(event, allow_nan=False))

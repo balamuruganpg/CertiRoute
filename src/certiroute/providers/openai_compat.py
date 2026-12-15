@@ -34,12 +34,16 @@ def _reject_nonfinite_token(text: str) -> float:
 
 
 def load_response_json(
-    text: str | bytes | bytearray, *, parse_float: Callable[[str], float] = float
+    text: str | bytes | bytearray,
+    *,
+    parse_float: Callable[[str], float] = float,
+    parse_int: Callable[[str], int | float] = int,
 ) -> object:
     """Parse response JSON with finite numbers only."""
     return json.loads(
         text,
         parse_float=partial(_reject_nonfinite_float, parse_float=parse_float),
+        parse_int=parse_int,
         parse_constant=_reject_nonfinite_token,
     )
 
@@ -70,21 +74,35 @@ def iter_sse_data_payloads(body: bytes | bytearray, *, allow_eof: bool = False) 
         yield b"\n".join(data_lines)
 
 
-def iter_json_documents(text: str, *, parse_float: Callable[[str], float] = float) -> list[object]:
+def iter_json_documents(
+    text: str,
+    *,
+    parse_float: Callable[[str], float] = float,
+    parse_int: Callable[[str], int | float] = int,
+) -> list[object]:
     """Complete JSON values in a body that is not one JSON document.
 
     Concatenated objects are included. A truncated value is skipped; this
     does not guess a number that was cut off.
     """
-    return [value for _, _, value in iter_json_document_spans(text, parse_float=parse_float)]
+    return [
+        value
+        for _, _, value in iter_json_document_spans(
+            text, parse_float=parse_float, parse_int=parse_int
+        )
+    ]
 
 
 def iter_json_document_spans(
-    text: str, *, parse_float: Callable[[str], float] = float
+    text: str,
+    *,
+    parse_float: Callable[[str], float] = float,
+    parse_int: Callable[[str], int | float] = int,
 ) -> Iterator[tuple[int, int, object]]:
     """Yield complete JSON values with their start and end offsets."""
     decoder = json.JSONDecoder(
         parse_float=partial(_reject_nonfinite_float, parse_float=parse_float),
+        parse_int=parse_int,
         parse_constant=_reject_nonfinite_token,
     )
     index = len(text) - len(text.lstrip())

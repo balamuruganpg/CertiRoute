@@ -8,7 +8,8 @@ from pathlib import Path
 from typing import Any
 
 from certiroute.provenance import content_hash
-from eval.live import _settle_token_usage, summarize_calls
+from eval.decimal_amounts import JSONFloat, parse_json_int
+from eval.live import _reported_dollars, _settle_token_usage, _xai_reported_dollars, summarize_calls
 from eval.offline import write_json
 
 # Pinned independently of the files under verification. The digest covers the
@@ -67,7 +68,8 @@ def export_snapshot(source: Path, out: Path) -> str:
                 saved = select(
                     attempt,
                     "tier ok cost_usd reserved_usd cost_known started_at "
-                    "status http_status cost_basis returned_model latency_ms retry_after_seconds",
+                    "status http_status cost_basis returned_model latency_ms retry_after_seconds "
+                    "cost_in_usd_ticks",
                 )
                 usage = attempt.get("usage")
                 saved["usage"] = (
@@ -107,7 +109,10 @@ def verify_snapshot(root: Path, expected_sha256: str = LIVE_GSM8K_V1_SHA256) -> 
     raw = files["observations.jsonl"]
     if hashlib.sha256(raw).hexdigest() != report["publication"]["observations_sha256"]:
         raise ValueError("Observation checksum mismatch")
-    observations = [json.loads(line) for line in raw.splitlines()]
+    observations = [
+        json.loads(line, parse_float=JSONFloat, parse_int=parse_json_int)
+        for line in raw.splitlines()
+    ]
     splits = json.loads(files["splits.json"])
     test_ids = splits["test"]
     policies = {"cheap-only", "strong-only", "CertiRoute"}
@@ -119,25 +124,26 @@ def verify_snapshot(root: Path, expected_sha256: str = LIVE_GSM8K_V1_SHA256) -> 
             if not attempt["cost_known"]:
                 cost = attempt["reserved_usd"]
             elif attempt["cost_basis"] == "xai_reported_usd_ticks":
-                cost = usage["cost_in_usd_ticks"] / 1e10
+                ticks = usage.get("cost_in_usd_ticks", attempt.get("cost_in_usd_ticks"))
+                cost = _xai_reported_dollars(ticks)
+                if cost is None:
+                    raise ValueError("Invalid xAI tick count")
             elif attempt["cost_basis"] == "provider_reported":
-                billed = usage.get("cost")
-                if (
-                    isinstance(billed, bool)
-                    or not isinstance(billed, (int, float))
-                    or not math.isfinite(billed)
-                    or billed < 0
-                ):
+                cost = _reported_dollars(usage.get("cost"))
+                if cost is None:
                     raise ValueError("Invalid provider-reported cost")
-                cost = float(billed)
             elif attempt["cost_basis"] in {
                 "actual_usage_times_recorded_cache_prices",
                 "uncached_input_upper_bound",
             }:
-                cached = usage.get("prompt_tokens_details", {}).get("cached_tokens", 0)
                 priced = _settle_token_usage(usage, prices)
-                if priced is None or not 0 <= cached <= usage["prompt_tokens"]:
-                    raise ValueError("Invalid cache usage")
+                details = usage.get("prompt_tokens_details")
+                if priced is None or (
+                    isinstance(details, dict)
+                    and details.get("cached_tokens") is not None
+                    and "cached_tokens" not in priced[2].get("prompt_tokens_details", {})
+                ):
+                    raise ValueError("Invalid token or cache usage")
                 cost = priced[0]
             else:
                 raise ValueError("Unknown cost basis in public snapshot")

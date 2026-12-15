@@ -4,7 +4,8 @@ import math
 import sys
 from collections import Counter
 from collections.abc import Iterable
-from decimal import Decimal
+from decimal import Context, Decimal
+from fractions import Fraction
 from functools import cached_property
 from typing import Self
 
@@ -41,13 +42,6 @@ class DecimalAmount:
     def __float__(self) -> float:
         return float(self.token)
 
-    def round_trips(self, value: float) -> bool:
-        token = str(value)
-        if token == self.token:
-            return True
-        rounded = DecimalAmount(token)
-        return (self.adjusted, self.digits) == (rounded.adjusted, rounded.digits)
-
     def places(self) -> Iterable[tuple[int, int]]:
         for offset, digit in enumerate(self.digits):
             if digit != "0":
@@ -73,6 +67,27 @@ class JSONFloat(float):
     @cached_property
     def exact(self) -> DecimalAmount:
         return DecimalAmount(self.token)
+
+
+def parse_json_int(token: str, *, saturate: bool = False) -> int | JSONFloat:
+    try:
+        return int(token)
+    except ValueError:
+        # Preserve a bill whose digits exceed Python's decimal integer limit.
+        return JSONFloat(token, saturate=saturate)
+
+
+def exact_dollars(value: Fraction) -> float:
+    """Return a float view and retain the exact token for journal accounting."""
+    reported = float(value)
+    numerator = Decimal(value.numerator)
+    # Recorded decimal rates, markups and scaling have only 2 and 5 as denominator
+    # factors. The denominator bit length bounds the number of places needed.
+    precision = len(numerator.as_tuple().digits) + value.denominator.bit_length()
+    exact = Context(prec=precision).divide(numerator, value.denominator)
+    if exact == Decimal(str(reported)):
+        return reported
+    return JSONFloat(str(exact))
 
 
 def _sum_places(amounts: Iterable[DecimalAmount]) -> dict[int, int]:
