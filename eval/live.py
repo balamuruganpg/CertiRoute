@@ -192,18 +192,16 @@ def _reported_dollars(value: object) -> float | None:
         return None
     if value < 0:
         return None
+    if isinstance(value, int):
+        if value.bit_length() > sys.float_info.max_exp:
+            return sys.float_info.max
+        value = JSONFloat(str(value))
     if isinstance(value, JSONFloat):
         if value.overflowed:
             return sys.float_info.max
         # Keep the original decimal for settlement when the float view is in range.
         return None if value.exact.negative else value
-    try:
-        amount = float(value)
-    except OverflowError:
-        return sys.float_info.max
-    if not math.isfinite(amount):
-        return None
-    return amount
+    return value if math.isfinite(value) else None
 
 
 def _xai_reported_dollars(ticks: object) -> float | None:
@@ -1028,7 +1026,7 @@ class Budget:
             self.entries = {ident: float(usd) for ident, usd in replayed.items()}
             self._settle_orphans()
         self.initial_charged = self.charged
-        self._opening_ids = frozenset(self.entries) if run_limit is not None else frozenset()
+        self._opening_ids = frozenset(self._exact_entries)
 
     def _note_reserve(
         self,
@@ -1106,6 +1104,16 @@ class Budget:
     def charged(self) -> float:
         return total_as_float(self._exact_entries.values())
 
+    def _run_charges(self) -> Iterator[DecimalAmount]:
+        for ident, charge in self._exact_entries.items():
+            if ident not in self._opening_ids:
+                yield charge
+
+    @property
+    def run_charged(self) -> float:
+        """Charges and active holds for entries opened by this budget instance."""
+        return total_as_float(self._run_charges())
+
     def append(self, event: dict[str, Any]) -> None:
         self._append_line(json.dumps(event, allow_nan=False))
 
@@ -1135,14 +1143,10 @@ class Budget:
             raise ValueError("Invalid reservation")
         if exceeds_cap(chain(self._exact_entries.values(), (amount,)), self.limit):
             raise ValueError("Live budget exhausted before sending request")
-        if self.run_limit is not None:
-            run_entries = (
-                charge
-                for ident, charge in self._exact_entries.items()
-                if ident not in self._opening_ids
-            )
-            if exceeds_cap(chain(run_entries, (amount,)), self.run_limit):
-                raise ValueError("Pilot budget exhausted before sending request")
+        if self.run_limit is not None and exceeds_cap(
+            chain(self._run_charges(), (amount,)), self.run_limit
+        ):
+            raise ValueError("Pilot budget exhausted before sending request")
         ident = uuid.uuid4().hex
         event = {**metadata, "event": "reserve", "id": ident, "usd": usd}
         if isinstance(usd, JSONFloat):
@@ -1335,6 +1339,17 @@ class MeteredTransport(httpx.AsyncBaseTransport):
         await self.upstream.aclose()
 
 
+def sum_call_costs(calls: list[dict[str, Any]]) -> float:
+    """Add attempt charges at their recorded precision and round the total once."""
+    amounts = []
+    for call in calls:
+        amount = _journal_usd(call["cost_usd"])
+        if amount is None:
+            raise ValueError("Invalid call cost")
+        amounts.append(amount)
+    return total_as_float(amounts)
+
+
 def summarize_calls(calls: list[dict[str, Any]]) -> dict[str, Any]:
     if not calls:
         return {"requests": 0, "status": "not_run"}
@@ -1354,7 +1369,7 @@ def summarize_calls(calls: list[dict[str, Any]]) -> dict[str, Any]:
         "error_rate": sum(not c["ok"] for c in calls) / len(calls),
         "latency_p50_ms": quantile(latencies, 0.5),
         "latency_p95_ms": quantile(latencies, 0.95),
-        "cost_usd": math.fsum(c["cost_usd"] for c in calls),
+        "cost_usd": sum_call_costs(attempts),
         "unknown_cost_requests": sum(not c["cost_known"] for c in calls),
         "known_prompt_tokens": sum(prompt for prompt, _ in known_usage),
         "known_completion_tokens": sum(completion for _, completion in known_usage),

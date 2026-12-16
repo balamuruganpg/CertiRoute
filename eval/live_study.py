@@ -35,7 +35,7 @@ from certiroute.providers.openai_compat import accepts_nonstream_completion, loa
 from certiroute.router.predictor import save_weights
 from eval.fit_router import fit_router
 from eval.fixtures import last_integer
-from eval.live import Budget, MeteredTransport, charge_is_accounted, summarize_calls
+from eval.live import Budget, MeteredTransport, charge_is_accounted, sum_call_costs, summarize_calls
 from eval.live_recovery import ResumeError, acquire_with_retry, load_checkpoint
 from eval.multibench import load_task
 from eval.offline import code_provenance, write_json
@@ -310,7 +310,7 @@ async def study(
             "ok": ok,
             "output": output,
             "latency_ms": 1000 * (time.perf_counter() - start),
-            "cost_usd": math.fsum(a["cost_usd"] for a in attempts),
+            "cost_usd": sum_call_costs(attempts),
             "cost_known": all(charge_is_accounted(a) for a in attempts),
             "attempts": attempts,
         }
@@ -386,7 +386,7 @@ async def study(
                 "upstream_attempts": summarize_calls(meter.calls),
                 "observations": measurements,
                 "budget_charged_usd_including_prior_runs": budget.charged,
-                "pilot_charged_usd": budget.charged - budget.initial_charged,
+                "pilot_charged_usd": budget.run_charged,
                 "projected_full_study_usd": projected,
                 "eligible_for_full_study": projected <= spec["budget_usd"] - budget.charged,
                 "limitations": [

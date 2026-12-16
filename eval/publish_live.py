@@ -182,9 +182,13 @@ def verify_snapshot(root: Path, expected_sha256: str = LIVE_GSM8K_V1_SHA256) -> 
         computed["regret_denominator"] = len(regrets)
         for key, expected in summary.items():
             actual = computed[key]
-            if expected is None and actual is None:
-                continue
-            if not math.isclose(actual, expected, rel_tol=1e-10, abs_tol=1e-12):
+            if type(actual) is int:
+                matches = actual == expected
+            elif actual is None and expected is None:
+                matches = True
+            else:
+                matches = math.isclose(actual, expected, rel_tol=1e-10, abs_tol=1e-12)
+            if not matches:
                 raise ValueError(f"Metric mismatch: {policy} / {key}")
     # Re-score published test outputs against the original public GSM8K references.
     from eval.fixtures import last_integer
