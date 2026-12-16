@@ -13,6 +13,7 @@ import random
 import secrets
 import time
 from datetime import UTC, date, datetime
+from fractions import Fraction
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -33,6 +34,7 @@ from certiroute.gateway.app import create_app
 from certiroute.provenance import content_hash, overlaps, prompt_signature
 from certiroute.providers.openai_compat import accepts_nonstream_completion, load_response_json
 from certiroute.router.predictor import save_weights
+from eval.decimal_amounts import DecimalAmount, JSONFloat, exceeds_cap
 from eval.fit_router import fit_router
 from eval.fixtures import last_integer
 from eval.live import Budget, MeteredTransport, charge_is_accounted, sum_call_costs, summarize_calls
@@ -372,8 +374,12 @@ async def study(
                 }
             # Average observed rates, with every routed test request conservatively
             # assumed to call both models. This projection is not a billing bound.
-            mean_pair_cost = sum(s["cost_usd"] / s["requests"] for s in summaries.values())
-            projected = mean_pair_cost * (spec["train"] + spec["calibration"] + 2 * spec["test"])
+            pilot_total = Fraction(0)
+            for attempt in meter.calls:
+                cost = attempt["cost_usd"]
+                pilot_total += Fraction(cost.token if isinstance(cost, JSONFloat) else str(cost))
+            projected_pairs = spec["train"] + spec["calibration"] + 2 * spec["test"]
+            projected = float(pilot_total * projected_pairs / (pilot_requests // 2))
             return {
                 "status": "pilot_complete",
                 "created_at": datetime.now(UTC).isoformat(),
@@ -388,7 +394,7 @@ async def study(
                 "budget_charged_usd_including_prior_runs": budget.charged,
                 "pilot_charged_usd": budget.run_charged,
                 "projected_full_study_usd": projected,
-                "eligible_for_full_study": projected <= spec["budget_usd"] - budget.charged,
+                "eligible_for_full_study": budget.can_afford(projected, spec["budget_usd"]),
                 "limitations": [
                     "Pilot only: no router training, CRC guarantee or CertiRoute comparison.",
                     "Projection uses pilot mean costs; actual charges may differ.",
@@ -505,7 +511,19 @@ async def study(
     return result
 
 
-def validate_pilot_report(report: dict[str, Any], spec: dict[str, Any], charged: float) -> None:
+def _projection_fits(projected: float, charged: float | Budget, limit: float) -> bool:
+    if isinstance(charged, Budget):
+        return charged.can_afford(projected, limit)
+    return (
+        math.isfinite(charged)
+        and charged >= 0
+        and not exceeds_cap((DecimalAmount(str(charged)), DecimalAmount(str(projected))), limit)
+    )
+
+
+def validate_pilot_report(
+    report: dict[str, Any], spec: dict[str, Any], charged: float | Budget
+) -> None:
     """Fail closed unless the same pair/scope passed a complete, affordable pilot."""
     if (
         report.get("status") != "pilot_complete"
@@ -525,15 +543,16 @@ def validate_pilot_report(report: dict[str, Any], spec: dict[str, Any], charged:
             raise ValueError("The pilot must have successful, metered requests for both providers")
     projected = report.get("projected_full_study_usd")
     prior = report.get("budget_charged_usd_including_prior_runs")
+    charged_usd = charged.charged if isinstance(charged, Budget) else charged
     if (
         not isinstance(projected, (int, float))
         or not math.isfinite(projected)
         or projected < 0
-        or projected > spec["budget_usd"] - charged
+        or not _projection_fits(projected, charged, spec["budget_usd"])
         or not isinstance(prior, (int, float))
         or not math.isfinite(prior)
         or prior < 0
-        or prior > charged
+        or prior > charged_usd
     ):
         raise ValueError(
             "The pilot projection exceeds the remaining budget or journal is inconsistent"
@@ -629,7 +648,7 @@ def main() -> None:
             if report.get("journal") != str(args.journal.resolve()):
                 parser.error("Preserve the pilot's budget journal for full execution")
             try:
-                validate_pilot_report(report, spec, budget.charged)
+                validate_pilot_report(report, spec, budget)
             except ValueError as exc:
                 parser.error(str(exc))
         if not args.resume:

@@ -7,7 +7,7 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
-from eval.live import Budget
+from eval.live import Budget, sum_call_costs
 
 
 class ResumeError(ValueError):
@@ -81,9 +81,12 @@ def load_checkpoint(out: Path, splits: dict[str, Any], budget: Budget) -> list[d
                 ):
                     raise ResumeError("Saved responses do not match the original budget journal")
                 seen.add(ident)
+                # The saved response has a rounded float view. Recover the amount
+                # used for accounting only after checking that view against the journal.
+                attempt["cost_usd"] = budget.recorded_charge(ident)
             if not math.isclose(
                 item["cost_usd"],
-                sum(a["cost_usd"] for a in item["attempts"]),
+                sum_call_costs(item["attempts"]),
                 rel_tol=0,
                 abs_tol=1e-12,
             ):

@@ -48,8 +48,8 @@ class FixtureRow(CalibrationRow):
 
 
 class TokenPrice(ConfigModel):
-    input_per_million: float = Field(ge=0)
-    output_per_million: float = Field(ge=0)
+    input_per_million: int | float = Field(ge=0)
+    output_per_million: int | float = Field(ge=0)
 
     def cost(self, usage: TokenCounts) -> float:
         return token_dollars(

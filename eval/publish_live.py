@@ -4,12 +4,19 @@ import argparse
 import hashlib
 import json
 import math
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
 from certiroute.provenance import content_hash
 from eval.decimal_amounts import JSONFloat, parse_json_int
-from eval.live import _reported_dollars, _settle_token_usage, _xai_reported_dollars, summarize_calls
+from eval.live import (
+    _reported_dollars,
+    _settle_token_usage,
+    _xai_reported_dollars,
+    sum_call_costs,
+    summarize_calls,
+)
 from eval.offline import write_json
 
 # Pinned independently of the files under verification. The digest covers the
@@ -105,7 +112,7 @@ def verify_snapshot(root: Path, expected_sha256: str = LIVE_GSM8K_V1_SHA256) -> 
     files = _snapshot_files(root)
     if _snapshot_digest(files) != expected_sha256:
         raise ValueError("Live snapshot checksum mismatch")
-    report = json.loads(files["results.json"])
+    report = json.loads(files["results.json"], parse_float=JSONFloat, parse_int=parse_json_int)
     raw = files["observations.jsonl"]
     if hashlib.sha256(raw).hexdigest() != report["publication"]["observations_sha256"]:
         raise ValueError("Observation checksum mismatch")
@@ -149,9 +156,11 @@ def verify_snapshot(root: Path, expected_sha256: str = LIVE_GSM8K_V1_SHA256) -> 
                 raise ValueError("Unknown cost basis in public snapshot")
             if not math.isclose(cost, attempt["cost_usd"], rel_tol=1e-10, abs_tol=1e-12):
                 raise ValueError("Attempt cost does not match usage/prices/reservation")
+            # Aggregate the recomputed charges before rounding, as in the live study.
+            attempt["cost_usd"] = cost
         if not math.isclose(
             item["cost_usd"],
-            sum(a["cost_usd"] for a in item["attempts"]),
+            sum_call_costs(item["attempts"]),
             rel_tol=1e-10,
             abs_tol=1e-12,
         ):
@@ -183,7 +192,12 @@ def verify_snapshot(root: Path, expected_sha256: str = LIVE_GSM8K_V1_SHA256) -> 
         for key, expected in summary.items():
             actual = computed[key]
             if type(actual) is int:
-                matches = actual == expected
+                try:
+                    matches = actual == (
+                        Decimal(expected.token) if isinstance(expected, JSONFloat) else expected
+                    )
+                except InvalidOperation:
+                    matches = False
             elif actual is None and expected is None:
                 matches = True
             else:

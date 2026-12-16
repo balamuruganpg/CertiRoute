@@ -1104,6 +1104,17 @@ class Budget:
     def charged(self) -> float:
         return total_as_float(self._exact_entries.values())
 
+    def recorded_charge(self, ident: str) -> float:
+        """Return the journal charge with its exact decimal token attached."""
+        return JSONFloat(self._exact_entries[ident].token)
+
+    def can_afford(self, usd: float, limit: float) -> bool:
+        """Check additional recorded dollars against the exact journal total."""
+        amount = _journal_usd(usd)
+        return amount is not None and not exceeds_cap(
+            chain(self._exact_entries.values(), (amount,)), limit
+        )
+
     def _run_charges(self) -> Iterator[DecimalAmount]:
         for ident, charge in self._exact_entries.items():
             if ident not in self._opening_ids:
