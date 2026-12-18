@@ -9,6 +9,7 @@ import random
 from collections import defaultdict
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
+from fractions import Fraction
 from pathlib import Path
 from statistics import NormalDist, mean, stdev
 from typing import Any
@@ -80,7 +81,18 @@ def policy_metrics(rows: list[ScoredRow], probabilities: list[float]) -> dict[st
     strong_cost = math.fsum(row.strong_cost for row in rows)
     if strong_cost <= 0:
         raise ValueError("Positive strong baseline cost required.")
-    cost = math.fsum(p * row.cheap_cost + (1 - p) * row.strong_cost for row, p in pairs)
+    if all(p in (0, 1) for p in probabilities):
+        cost = math.fsum(row.cheap_cost if p else row.strong_cost for row, p in pairs)
+    else:
+        # Preserve both weighted charges, including subnormal contributions,
+        # until the entire expected cost has been summed.
+        expected_cost = Fraction(0)
+        for row, p in pairs:
+            weight = Fraction(p)
+            cheap_charge = weight * Fraction(row.cheap_cost)
+            strong_charge = (1 - weight) * Fraction(row.strong_cost)
+            expected_cost += cheap_charge + strong_charge
+        cost = float(expected_cost)
     return {
         "quality": math.fsum(p * row.q_cheap + (1 - p) * row.q_strong for row, p in pairs)
         / len(rows),

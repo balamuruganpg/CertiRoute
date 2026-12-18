@@ -22,6 +22,7 @@ from certiroute.router.predictor import LearnedPredictor, save_weights
 from certiroute.router.scope import with_generation_defaults
 from eval.benchmarks import BenchmarkRow, portfolio_metrics, read_benchmark
 from eval.fit_router import fit_router
+from eval.fixtures import TokenPrice
 from eval.offline import code_provenance, write_json
 from eval.repeated import (
     ScoredRow,
@@ -109,16 +110,16 @@ def run_task(name: str, data: Path, out: Path, repeats: int, seed: int) -> dict[
     weights = fit_router(training, config, content_hash([r.model_dump() for r in train]), seed)
     save_weights(weights, config.router.artifact)
     predictor = LearnedPredictor(weights)
+    prices = {
+        tier: TokenPrice(
+            input_per_million=manifest["pricing"][tier][0],
+            output_per_million=manifest["pricing"][tier][1],
+        )
+        for tier in ("cheap", "strong")
+    }
     scores = []
     for row in pool:
         predictor.check_independent(row.request)
-        costs = {}
-        for tier in ("cheap", "strong"):
-            usage = getattr(row, tier + "_usage")
-            price = manifest["pricing"][tier]
-            costs[tier] = (
-                usage.prompt_tokens * price[0] + usage.completion_tokens * price[1]
-            ) / 1e6
         scores.append(
             ScoredRow(
                 row.id,
@@ -126,8 +127,8 @@ def run_task(name: str, data: Path, out: Path, repeats: int, seed: int) -> dict[
                 int(content_hash(["random-rank", seed, row.id]), 16) / (2**256),
                 row.q_cheap,
                 row.q_strong,
-                costs["cheap"],
-                costs["strong"],
+                prices["cheap"].cost(row.cheap_usage),
+                prices["strong"].cost(row.strong_usage),
                 content_hash(extract_features(row.request)),
                 content_hash(row.request["messages"]),
             )

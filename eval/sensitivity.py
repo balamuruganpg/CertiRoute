@@ -9,6 +9,7 @@ from bisect import bisect_right
 from collections import defaultdict
 from dataclasses import asdict
 from datetime import UTC, datetime
+from fractions import Fraction
 from pathlib import Path
 from statistics import mean, variance
 from typing import Any, Self
@@ -91,22 +92,26 @@ class TestCurve:
         ordered = sorted(zip(scores, rows, strict=True), key=lambda pair: pair[0])
         self.scores = [score for score, _ in ordered]
         self.n = len(rows)
-        self.strong_cost = math.fsum(row.strong_cost for row in rows)
+        total_cost = sum((Fraction(row.strong_cost) for row in rows), start=Fraction(0))
+        self.strong_cost = float(total_cost)
         if self.strong_cost <= 0:
             raise ValueError("Strong cost must be positive.")
         self.strong_quality = math.fsum(row.q_strong for row in rows)
         self.loss = [0.0] * (self.n + 1)
         self.quality_delta = [0.0] * (self.n + 1)
-        self.cost_delta = [0.0] * (self.n + 1)
+        # Keep exact selected totals while switching rows from strong to cheap.
+        # Rounded deltas can cancel the smaller charge when prices differ greatly.
+        self.costs = [total_cost] * (self.n + 1)
         for index in range(self.n - 1, -1, -1):
             row = ordered[index][1]
             self.loss[index] = self.loss[index + 1] + row.regret
             self.quality_delta[index] = self.quality_delta[index + 1] + row.q_cheap - row.q_strong
-            self.cost_delta[index] = self.cost_delta[index + 1] + row.cheap_cost - row.strong_cost
+            total_cost += Fraction(row.cheap_cost) - Fraction(row.strong_cost)
+            self.costs[index] = total_cost
 
     def at(self, threshold: float) -> dict[str, float]:
         index = bisect_right(self.scores, threshold)
-        cost = self.strong_cost + self.cost_delta[index]
+        cost = float(self.costs[index])
         return {
             "regret": self.loss[index] / self.n,
             "quality": (self.strong_quality + self.quality_delta[index]) / self.n,
