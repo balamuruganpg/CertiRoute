@@ -21,7 +21,7 @@ from certiroute.config import ConfigModel, GatewayConfig, load_config
 from certiroute.provenance import content_hash
 from certiroute.router.features import extract_features
 from certiroute.router.predictor import LearnedPredictor, save_weights
-from eval.exact_values import exact_fraction
+from eval.exact_values import ExactFloat, exact_fraction, exact_mean
 from eval.fit_router import fit_router
 from eval.fixtures import read_fixture, read_pricing
 from eval.manifest import read_manifest
@@ -115,9 +115,9 @@ class TestCurve:
         return {
             "regret": float(self.loss[index] / self.n),
             "quality": float(self.qualities[index] / self.n),
-            "cost_usd": float(cost),
-            "savings_vs_strong": float(1 - cost / self.strong_cost),
-            "strong_fraction": index / self.n,
+            "cost_usd": ExactFloat(cost),
+            "savings_vs_strong": ExactFloat(1 - cost / self.strong_cost),
+            "strong_fraction": ExactFloat(Fraction(index, self.n)),
         }
 
 
@@ -148,6 +148,17 @@ def evaluate_cell(
     ]
 
 
+def _mean_metrics(measurements: list[dict[str, float]]) -> dict[str, float]:
+    return {
+        "mean_regret": mean(row["regret"] for row in measurements),
+        "mean_quality": mean(row["quality"] for row in measurements),
+        **{
+            "mean_" + field: exact_mean(row[field] for row in measurements)
+            for field in ("cost_usd", "savings_vs_strong", "strong_fraction")
+        },
+    }
+
+
 def summarize_cell(
     measurements: list[dict[str, float]],
     epsilon: float,
@@ -157,13 +168,26 @@ def summarize_cell(
     risks = [row["regret"] for row in measurements]
     adjusted = mean_interval(risks, study.confidence, comparisons, (0, 1))
     return {
-        **{"mean_" + field: mean(row[field] for row in measurements) for field in METRICS},
+        **_mean_metrics(measurements),
         "regret_ci_bonferroni": adjusted,
         "regret_variance": variance(risks),
         "threshold_variance": variance(row["threshold"] for row in measurements),
         "regret_quantiles": {str(q): quantile(risks, q) for q in (0.05, 0.5, 0.95)},
         "fraction_exceeding_epsilon": mean(float(r > epsilon) for r in risks),
         "non_rejection": adjusted[0] <= epsilon,
+    }
+
+
+def _average_cells(cells: list[dict[str, Any]]) -> dict[str, float]:
+    return {
+        **{
+            field: mean(row[field] for row in cells)
+            for field in ("mean_regret", "mean_quality", "fraction_exceeding_epsilon")
+        },
+        **{
+            field: exact_mean(row[field] for row in cells)
+            for field in ("mean_cost_usd", "mean_savings_vs_strong")
+        },
     }
 
 
@@ -188,16 +212,7 @@ def aggregate(
                 by_seed = [
                     {
                         "training_seed": seed,
-                        **{
-                            field: mean(r[field] for r in selected if r["training_seed"] == seed)
-                            for field in (
-                                "mean_regret",
-                                "mean_quality",
-                                "mean_cost_usd",
-                                "mean_savings_vs_strong",
-                                "fraction_exceeding_epsilon",
-                            )
-                        },
+                        **_average_cells([r for r in selected if r["training_seed"] == seed]),
                     }
                     for seed in study.training_seeds
                 ]
@@ -206,11 +221,7 @@ def aggregate(
                         "calibration_size": n_cal,
                         "epsilon": epsilon,
                         "policy": policy,
-                        **{
-                            field: mean(r[field] for r in by_seed)
-                            for field in by_seed[0]
-                            if field != "training_seed"
-                        },
+                        **_average_cells(by_seed),
                         "seed_mean_regret_range": [
                             min(r["mean_regret"] for r in by_seed),
                             max(r["mean_regret"] for r in by_seed),
@@ -231,7 +242,9 @@ def aggregate(
                 {
                     "calibration_size": n_cal,
                     "epsilon": epsilon,
-                    "mean_savings_advantage": mean(r["mean_savings_advantage"] for r in pairs),
+                    "mean_savings_advantage": exact_mean(
+                        r["mean_savings_advantage"] for r in pairs
+                    ),
                     "seed_pair_range": [
                         min(r["mean_savings_advantage"] for r in pairs),
                         max(r["mean_savings_advantage"] for r in pairs),
@@ -421,7 +434,8 @@ def run(
                         for ranking_seed in study.ranking_seeds:
                             baseline = groups[(n_cal, "random-CRC", ranking_seed, epsilon)]
                             differences = [
-                                a["savings_vs_strong"] - b["savings_vs_strong"]
+                                exact_fraction(a["savings_vs_strong"])
+                                - exact_fraction(b["savings_vs_strong"])
                                 for a, b in zip(learned, baseline, strict=True)
                             ]
                             paired.append(
@@ -430,7 +444,7 @@ def run(
                                     "ranking_seed": ranking_seed,
                                     "calibration_size": n_cal,
                                     "epsilon": epsilon,
-                                    "mean_savings_advantage": mean(differences),
+                                    "mean_savings_advantage": ExactFloat(mean(differences)),
                                     "paired_ci_bonferroni": mean_interval(
                                         differences, study.confidence, paired_family
                                     ),
@@ -440,9 +454,7 @@ def run(
                     {
                         "training_seed": training_seed,
                         "policy": name,
-                        **{
-                            "mean_" + field: mean(row[field] for row in values) for field in METRICS
-                        },
+                        **_mean_metrics(values),
                     }
                     for name, values in baseline_groups.items()
                 )

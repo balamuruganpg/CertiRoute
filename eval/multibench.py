@@ -32,6 +32,7 @@ from eval.repeated import (
     evaluate_draw,
     mean_interval,
     summarize,
+    write_draws,
 )
 
 EPSILONS = [0.01, 0.02, 0.05, 0.10]
@@ -201,9 +202,7 @@ def run_task(name: str, data: Path, out: Path, repeats: int, seed: int) -> dict[
             "first_test_ids": [pool[i].id for i in test],
         },
     )
-    with (out / "draws.jsonl").open("x", encoding="utf-8") as f:
-        for draw in draws:
-            f.write(json.dumps(draw) + "\n")
+    write_draws(out / "draws.jsonl", draws)
     summaries, _ = summarize(draws, EPSILONS, study)
     result = {
         "task": name,

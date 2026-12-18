@@ -24,7 +24,13 @@ from certiroute.provenance import content_hash
 from certiroute.router.features import extract_features
 from certiroute.router.policy import certification
 from certiroute.router.predictor import LearnedPredictor, save_weights
-from eval.exact_values import ExactFloat, exact_fraction
+from eval.exact_values import (
+    ExactFloat,
+    exact_fraction,
+    exact_mean,
+    exact_record,
+    restore_exact_fields,
+)
 from eval.fit_router import fit_router
 from eval.fixtures import read_fixture, read_pricing
 from eval.manifest import read_manifest
@@ -65,21 +71,11 @@ class ScoredRow:
 
     def to_record(self) -> dict[str, Any]:
         """Persist modeled costs alongside their float views for downstream replay."""
-        record = asdict(self)
-        for field in ("cheap_cost", "strong_cost"):
-            value = record[field]
-            if isinstance(value, ExactFloat) and value.exact != Fraction(value):
-                record[field + "_exact"] = str(value.exact)
-        return record
+        return exact_record(asdict(self), "cheap_cost", "strong_cost")
 
     @classmethod
     def from_record(cls, record: dict[str, Any]) -> "ScoredRow":
-        values = record.copy()
-        for field in ("cheap_cost", "strong_cost"):
-            exact = values.pop(field + "_exact", None)
-            if exact is not None:
-                values[field] = ExactFloat(Fraction(exact))
-        return cls(**values)
+        return cls(**restore_exact_fields(record, "cheap_cost", "strong_cost"))
 
 
 def draw_split(size: int, n_cal: int, seed: int, repeat: int) -> tuple[list[int], list[int]]:
@@ -115,7 +111,7 @@ def policy_metrics(
         "quality": float(quality / len(rows)),
         "regret": float(regret / len(rows)),
         "cost_usd": ExactFloat(cost / len(rows) if per_request else cost),
-        "savings_vs_strong": float(1 - cost / strong_cost),
+        "savings_vs_strong": ExactFloat(1 - cost / strong_cost),
         "strong_fraction": ExactFloat(strong_count / len(rows)),
     }
 
@@ -179,8 +175,8 @@ def _zero_regret_features(calibration: list[ScoredRow]) -> dict[str, list[str]]:
     }
 
 
-def mean_interval(
-    values: list[float],
+def mean_interval[Number: (float, Fraction)](
+    values: list[Number],
     confidence: float = 0.95,
     comparisons: int = 1,
     bounds: tuple[float, float] | None = None,
@@ -192,7 +188,7 @@ def mean_interval(
     """
     if len(values) < 2 or comparisons < 1:
         raise ValueError("Need at least two draws and a positive comparison count.")
-    center = mean(values)
+    center = float(mean(values))
     z = NormalDist().inv_cdf(1 - (1 - confidence) / (2 * comparisons))
     half = z * stdev(values) / math.sqrt(len(values))
     lower, upper = center - half, center + half
@@ -215,6 +211,7 @@ def summarize(
     groups: dict[tuple[str, float | None, float | None], list[dict[str, Any]]] = defaultdict(list)
     for draw in draws:
         for row in draw["policies"]:
+            row = restore_exact_fields(row, "cost_usd", "savings_vs_strong", "strong_fraction")
             groups[(row["policy"], row.get("epsilon"), row.get("probability"))].append(row)
     summaries = []
     for (policy, epsilon, probability), rows in groups.items():
@@ -236,11 +233,9 @@ def summarize(
                 },
                 "non_rejection": adjusted[0] <= epsilon if epsilon is not None else None,
                 "mean_quality": mean(r["quality"] for r in rows),
-                "mean_cost_usd": float(mean(exact_fraction(r["cost_usd"]) for r in rows)),
-                "mean_savings_vs_strong": mean(r["savings_vs_strong"] for r in rows),
-                "mean_strong_fraction": float(
-                    mean(exact_fraction(r["strong_fraction"]) for r in rows)
-                ),
+                "mean_cost_usd": float(exact_mean(r["cost_usd"] for r in rows)),
+                "mean_savings_vs_strong": float(exact_mean(r["savings_vs_strong"] for r in rows)),
+                "mean_strong_fraction": float(exact_mean(r["strong_fraction"] for r in rows)),
             }
         )
     comparisons = []
@@ -248,17 +243,31 @@ def summarize(
         learned = groups[("CertiRoute", epsilon, None)]
         baseline = groups[("random-score-CRC", epsilon, None)]
         differences = [
-            a["savings_vs_strong"] - b["savings_vs_strong"]
+            exact_fraction(a["savings_vs_strong"]) - exact_fraction(b["savings_vs_strong"])
             for a, b in zip(learned, baseline, strict=True)
         ]
         comparisons.append(
             {
                 "epsilon": epsilon,
-                "mean_savings_advantage": mean(differences),
+                "mean_savings_advantage": float(mean(differences)),
                 "paired_ci_bonferroni": mean_interval(differences, study.confidence, len(epsilons)),
             }
         )
     return summaries, comparisons
+
+
+def write_draws(path: Path, draws: list[dict[str, Any]]) -> None:
+    """Persist draw metrics with the precision needed to recompute their summaries."""
+    with path.open("x", encoding="utf-8") as target:
+        for draw in draws:
+            record = {
+                **draw,
+                "policies": [
+                    exact_record(row, "cost_usd", "savings_vs_strong", "strong_fraction")
+                    for row in draw["policies"]
+                ],
+            }
+            target.write(json.dumps(record, sort_keys=True, allow_nan=False) + "\n")
 
 
 def run(
@@ -348,9 +357,7 @@ def run(
                 ),
             }
         )
-    with (out / "draws.jsonl").open("x", encoding="utf-8") as target:
-        for draw in draws:
-            target.write(json.dumps(draw, sort_keys=True, allow_nan=False) + "\n")
+    write_draws(out / "draws.jsonl", draws)
     summaries, comparisons = summarize(draws, epsilons, study)
 
     # Verify the precomputed G1 path against real gateway routing on the first draw.

@@ -65,5 +65,5 @@ def portfolio_metrics(tasks: list[dict[str, float]]) -> dict[str, float]:
         "regret": mean(t["regret"] for t in tasks),
         "cost_usd": ExactFloat(cost / len(tasks)),
         "strong_cost_usd": ExactFloat(strong_cost / len(tasks)),
-        "savings_vs_strong": float(1 - cost / strong_cost),
+        "savings_vs_strong": ExactFloat(1 - cost / strong_cost),
     }
