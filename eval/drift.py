@@ -12,9 +12,11 @@ from typing import Any
 from certiroute.calibration.crc import crc_lambda
 from certiroute.monitor.drift import score_shift
 from certiroute.provenance import content_hash
-from eval.exact_values import ExactFloat, exact_fraction
+from eval.exact_values import ExactFloat, exact_fraction, exact_mean, exact_record
 from eval.offline import code_provenance, write_json
-from eval.repeated import ScoredRow, mean_interval, policy_metrics
+from eval.repeated import METRIC_FIELDS, ScoredRow, mean_interval, policy_metrics
+
+ARMS = ("before", "recalibrated", "detector_policy")
 
 
 def run(source: Path, out: Path, repeats: int = 1000) -> dict[str, Any]:
@@ -71,7 +73,7 @@ def run(source: Path, out: Path, repeats: int = 1000) -> dict[str, Any]:
                     "detector_policy": deployed,
                     "source_threshold": old,
                     "target_threshold": new,
-                    "audit_incremental_cost_usd": float(audit_cheap_cost),
+                    "audit_incremental_cost_usd": ExactFloat(audit_cheap_cost),
                     "audit_total_pair_cost_usd": ExactFloat(audit_cheap_cost + audit_strong_cost),
                     "partition_sha256": content_hash(partitions),
                 }
@@ -95,22 +97,27 @@ def run(source: Path, out: Path, repeats: int = 1000) -> dict[str, Any]:
             "detection_delay_requests_if_detected": 100,
             "additional_audit_requests_before_reactivation": 100,
             "mean_audit_pair_cost_usd": float(
-                mean(exact_fraction(d["audit_total_pair_cost_usd"]) for d in draws)
+                exact_mean(d["audit_total_pair_cost_usd"] for d in draws)
             ),
         }
-        for arm in ("before", "recalibrated", "detector_policy"):
+        for arm in ARMS:
             risks = [d[arm]["regret"] for d in draws]
             ci = mean_interval(risks, comparisons=6, bounds=(0, 1))
             summary[arm] = {
-                "mean_regret": mean(risks),
+                "mean_regret": float(exact_mean(risks)),
                 "regret_ci_family6": ci,
                 "non_rejection": ci[0] <= 0.05,
-                "mean_savings": mean(d[arm]["savings_vs_strong"] for d in draws),
+                "mean_savings": float(exact_mean(d[arm]["savings_vs_strong"] for d in draws)),
             }
         results.append(summary)
         with (out / (source_domain + "-to-" + target_domain + ".jsonl")).open("x") as f:
             for draw in draws:
-                f.write(json.dumps(draw) + "\n")
+                record = exact_record(
+                    draw, "audit_incremental_cost_usd", "audit_total_pair_cost_usd"
+                )
+                for arm in ARMS:
+                    record[arm] = exact_record(draw[arm], *METRIC_FIELDS)
+                f.write(json.dumps(record) + "\n")
     result = {
         "epsilon": 0.05,
         "repeats": repeats,

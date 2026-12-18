@@ -21,16 +21,32 @@ from certiroute.config import ConfigModel, GatewayConfig, load_config
 from certiroute.provenance import content_hash
 from certiroute.router.features import extract_features
 from certiroute.router.predictor import LearnedPredictor, save_weights
-from eval.exact_values import ExactFloat, exact_fraction, exact_mean
+from eval.exact_values import (
+    ExactFloat,
+    exact_fraction,
+    exact_mean,
+    exact_record,
+    restore_exact_fields,
+)
 from eval.fit_router import fit_router
 from eval.fixtures import read_fixture, read_pricing
 from eval.manifest import read_manifest
 from eval.offline import code_provenance, dataset_for, split_rows, write_json
-from eval.repeated import ScoredRow, draw_split, mean_interval, quantile
+from eval.repeated import METRIC_FIELDS, ScoredRow, draw_split, mean_interval, quantile
 
 POLICIES = ("CRC", "no-CRC", "random-CRC")
-METRICS = ("regret", "quality", "cost_usd", "savings_vs_strong", "strong_fraction")
-DRAW_COLUMNS = ["calibration_size", "policy", "ranking_seed", "epsilon", "threshold", *METRICS]
+METRICS = METRIC_FIELDS
+MEAN_METRICS = tuple("mean_" + field for field in METRICS)
+AGGREGATE_MEANS = ("mean_regret", "mean_quality", "mean_cost_usd", "mean_savings_vs_strong")
+DRAW_COLUMNS = [
+    "calibration_size",
+    "policy",
+    "ranking_seed",
+    "epsilon",
+    "threshold",
+    *METRICS,
+    *(field + "_exact" for field in METRICS),
+]
 
 
 class SensitivityConfig(ConfigModel):
@@ -113,8 +129,8 @@ class TestCurve:
         index = bisect_right(self.scores, threshold)
         cost = self.costs[index]
         return {
-            "regret": float(self.loss[index] / self.n),
-            "quality": float(self.qualities[index] / self.n),
+            "regret": ExactFloat(self.loss[index] / self.n),
+            "quality": ExactFloat(self.qualities[index] / self.n),
             "cost_usd": ExactFloat(cost),
             "savings_vs_strong": ExactFloat(1 - cost / self.strong_cost),
             "strong_fraction": ExactFloat(Fraction(index, self.n)),
@@ -149,14 +165,7 @@ def evaluate_cell(
 
 
 def _mean_metrics(measurements: list[dict[str, float]]) -> dict[str, float]:
-    return {
-        "mean_regret": mean(row["regret"] for row in measurements),
-        "mean_quality": mean(row["quality"] for row in measurements),
-        **{
-            "mean_" + field: exact_mean(row[field] for row in measurements)
-            for field in ("cost_usd", "savings_vs_strong", "strong_fraction")
-        },
-    }
+    return {"mean_" + field: exact_mean(row[field] for row in measurements) for field in METRICS}
 
 
 def summarize_cell(
@@ -165,30 +174,32 @@ def summarize_cell(
     study: SensitivityConfig,
     comparisons: int,
 ) -> dict[str, Any]:
+    measurements = [restore_exact_fields(row, *METRICS) for row in measurements]
     risks = [row["regret"] for row in measurements]
     adjusted = mean_interval(risks, study.confidence, comparisons, (0, 1))
-    return {
-        **_mean_metrics(measurements),
-        "regret_ci_bonferroni": adjusted,
-        "regret_variance": variance(risks),
-        "threshold_variance": variance(row["threshold"] for row in measurements),
-        "regret_quantiles": {str(q): quantile(risks, q) for q in (0.05, 0.5, 0.95)},
-        "fraction_exceeding_epsilon": mean(float(r > epsilon) for r in risks),
-        "non_rejection": adjusted[0] <= epsilon,
-    }
+    return exact_record(
+        {
+            **_mean_metrics(measurements),
+            "regret_ci_bonferroni": adjusted,
+            "regret_variance": float(variance(exact_fraction(r) for r in risks)),
+            "threshold_variance": variance(row["threshold"] for row in measurements),
+            "regret_quantiles": {str(q): quantile(risks, q) for q in (0.05, 0.5, 0.95)},
+            "fraction_exceeding_epsilon": mean(float(r > epsilon) for r in risks),
+            "non_rejection": adjusted[0] <= epsilon,
+        },
+        *MEAN_METRICS,
+    )
 
 
-def _average_cells(cells: list[dict[str, Any]]) -> dict[str, float]:
-    return {
-        **{
-            field: mean(row[field] for row in cells)
-            for field in ("mean_regret", "mean_quality", "fraction_exceeding_epsilon")
+def _average_cells(cells: list[dict[str, Any]]) -> dict[str, Any]:
+    cells = [restore_exact_fields(row, *AGGREGATE_MEANS) for row in cells]
+    return exact_record(
+        {
+            "fraction_exceeding_epsilon": mean(row["fraction_exceeding_epsilon"] for row in cells),
+            **{field: exact_mean(row[field] for row in cells) for field in AGGREGATE_MEANS},
         },
-        **{
-            field: exact_mean(row[field] for row in cells)
-            for field in ("mean_cost_usd", "mean_savings_vs_strong")
-        },
-    }
+        *AGGREGATE_MEANS,
+    )
 
 
 def aggregate(
@@ -197,6 +208,7 @@ def aggregate(
     study: SensitivityConfig,
     epsilons: list[float],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    comparisons = [restore_exact_fields(row, "mean_savings_advantage") for row in comparisons]
     summaries = []
     advantages = []
     for n_cal in study.calibration_sizes:
@@ -239,22 +251,25 @@ def aggregate(
                 r for r in comparisons if r["calibration_size"] == n_cal and r["epsilon"] == epsilon
             ]
             advantages.append(
-                {
-                    "calibration_size": n_cal,
-                    "epsilon": epsilon,
-                    "mean_savings_advantage": exact_mean(
-                        r["mean_savings_advantage"] for r in pairs
-                    ),
-                    "seed_pair_range": [
-                        min(r["mean_savings_advantage"] for r in pairs),
-                        max(r["mean_savings_advantage"] for r in pairs),
-                    ],
-                    "positive_pairs": sum(r["mean_savings_advantage"] > 0 for r in pairs),
-                    "positive_adjusted_ci_pairs": sum(
-                        r["paired_ci_bonferroni"][0] > 0 for r in pairs
-                    ),
-                    "pair_count": len(pairs),
-                }
+                exact_record(
+                    {
+                        "calibration_size": n_cal,
+                        "epsilon": epsilon,
+                        "mean_savings_advantage": exact_mean(
+                            r["mean_savings_advantage"] for r in pairs
+                        ),
+                        "seed_pair_range": [
+                            min(r["mean_savings_advantage"] for r in pairs),
+                            max(r["mean_savings_advantage"] for r in pairs),
+                        ],
+                        "positive_pairs": sum(r["mean_savings_advantage"] > 0 for r in pairs),
+                        "positive_adjusted_ci_pairs": sum(
+                            r["paired_ci_bonferroni"][0] > 0 for r in pairs
+                        ),
+                        "pair_count": len(pairs),
+                    },
+                    "mean_savings_advantage",
+                )
             )
     return summaries, advantages
 
@@ -398,16 +413,16 @@ def run(
                             for measurement in measurements:
                                 epsilon = measurement["epsilon"]
                                 groups[(n_cal, policy, ranking_seed, epsilon)].append(measurement)
-                                metrics.append(
-                                    [
-                                        n_cal,
-                                        policy,
-                                        ranking_seed,
-                                        epsilon,
-                                        measurement["threshold"],
-                                        *(measurement[field] for field in METRICS),
-                                    ]
+                                record = exact_record(
+                                    {
+                                        "calibration_size": n_cal,
+                                        "policy": policy,
+                                        "ranking_seed": ranking_seed,
+                                        **measurement,
+                                    },
+                                    *METRICS,
                                 )
+                                metrics.append([record.get(field) for field in DRAW_COLUMNS])
                     record = {
                         "training_seed": training_seed,
                         "repeat": repeat,
@@ -439,23 +454,29 @@ def run(
                                 for a, b in zip(learned, baseline, strict=True)
                             ]
                             paired.append(
-                                {
-                                    "training_seed": training_seed,
-                                    "ranking_seed": ranking_seed,
-                                    "calibration_size": n_cal,
-                                    "epsilon": epsilon,
-                                    "mean_savings_advantage": ExactFloat(mean(differences)),
-                                    "paired_ci_bonferroni": mean_interval(
-                                        differences, study.confidence, paired_family
-                                    ),
-                                }
+                                exact_record(
+                                    {
+                                        "training_seed": training_seed,
+                                        "ranking_seed": ranking_seed,
+                                        "calibration_size": n_cal,
+                                        "epsilon": epsilon,
+                                        "mean_savings_advantage": ExactFloat(mean(differences)),
+                                        "paired_ci_bonferroni": mean_interval(
+                                            differences, study.confidence, paired_family
+                                        ),
+                                    },
+                                    "mean_savings_advantage",
+                                )
                             )
                 baselines.extend(
-                    {
-                        "training_seed": training_seed,
-                        "policy": name,
-                        **_mean_metrics(values),
-                    }
+                    exact_record(
+                        {
+                            "training_seed": training_seed,
+                            "policy": name,
+                            **_mean_metrics(values),
+                        },
+                        *MEAN_METRICS,
+                    )
                     for name, values in baseline_groups.items()
                 )
                 seed_artifacts.append(

@@ -147,6 +147,11 @@ configuration based on favorable outcomes or promote any result to production.
 per-cell and aggregate statistics and paired comparisons. `draws.jsonl.gz`
 records every partition checksum, threshold and metric in the order specified
 by `draw_columns`; deterministic compression permits checksum comparison.
+New runs append optional `*_exact` columns containing rational strings for
+metrics that require rounding, with `null` for exactly representable values.
+The cell, seed and paired means in `results.json` also include exact sidecars
+where needed. Use `eval.exact_values.restore_exact_fields` on records before
+recomputing aggregates. Older artifacts with numeric fields alone remain readable.
 Each `seed-*/` directory contains the training rows, frozen learned weights,
 pool scores, random rankings and ordered train/pool IDs. These are research
 artifacts, not newly deployed gateway calibrations.

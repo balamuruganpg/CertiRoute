@@ -5,13 +5,12 @@ import json
 import re
 from fractions import Fraction
 from pathlib import Path
-from statistics import mean
 from typing import Any
 
 from pydantic import Field
 
 from certiroute.calibration.artifact import CalibrationRow
-from eval.exact_values import ExactFloat, exact_fraction
+from eval.exact_values import ExactFloat, exact_fraction, exact_mean
 from eval.fixtures import TokenCounts
 
 
@@ -61,8 +60,8 @@ def portfolio_metrics(tasks: list[dict[str, float]]) -> dict[str, float]:
     cost = sum((exact_fraction(t["cost_usd"]) for t in tasks), start=Fraction(0))
     strong_cost = sum((exact_fraction(t["strong_cost_usd"]) for t in tasks), start=Fraction(0))
     return {
-        "quality": mean(t["quality"] for t in tasks),
-        "regret": mean(t["regret"] for t in tasks),
+        "quality": exact_mean(t["quality"] for t in tasks),
+        "regret": exact_mean(t["regret"] for t in tasks),
         "cost_usd": ExactFloat(cost / len(tasks)),
         "strong_cost_usd": ExactFloat(strong_cost / len(tasks)),
         "savings_vs_strong": ExactFloat(1 - cost / strong_cost),

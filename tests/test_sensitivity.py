@@ -11,6 +11,7 @@ import httpx
 import pytest
 
 from certiroute.calibration.crc import crc_lambda
+from eval.exact_values import exact_mean
 from eval.repeated import ScoredRow, policy_metrics
 from eval.sensitivity import (
     SensitivityConfig,
@@ -125,7 +126,7 @@ def test_small_sweep_is_offline_reproducible_and_does_not_pool_seed_uncertainty(
     assert len(first["cells"]) == 2 * 2 * 4 * 4
     assert first["risk_ci_family_size"] == len(first["cells"])
     for row in first["summaries"]:
-        assert row["mean_regret"] == mean(s["mean_regret"] for s in row["by_training_seed"])
+        assert row["mean_regret"] == exact_mean(s["mean_regret"] for s in row["by_training_seed"])
         assert (
             "aggregate_ci" not in row
         )  # Seeds reuse data; no spurious pooled confidence interval.

@@ -17,12 +17,12 @@ from certiroute.config import ConfigModel, load_config
 from certiroute.provenance import content_hash
 from certiroute.router.features import extract_features
 from certiroute.router.predictor import LearnedPredictor, save_weights
-from eval.exact_values import exact_fraction
+from eval.exact_values import exact_mean, exact_record
 from eval.fit_router import fit_router
 from eval.fixtures import read_fixture, read_pricing
 from eval.manifest import read_manifest
 from eval.offline import code_provenance, dataset_for, split_rows, write_json
-from eval.repeated import ScoredRow, mean_interval, policy_metrics, quantile
+from eval.repeated import METRIC_FIELDS, ScoredRow, mean_interval, policy_metrics, quantile
 
 
 class ShiftConfig(ConfigModel):
@@ -200,7 +200,7 @@ def run(
                     {
                         "repeat": repeat,
                         "partitions": partitions,
-                        "policies": policies,
+                        "policies": [exact_record(row, *METRIC_FIELDS) for row in policies],
                     },
                     sort_keys=True,
                     allow_nan=False,
@@ -211,24 +211,24 @@ def run(
     summaries = []
     for (direction, arm_name, epsilon), observations in groups.items():
         risks = [r["regret"] for r in observations]
+        mean_regret = float(exact_mean(risks))
         interval = mean_interval(risks, study.confidence, family, (0, 1))
         summaries.append(
             {
                 "direction": direction,
                 "arm": arm_name,
                 "epsilon": epsilon,
-                "mean_regret": mean(risks),
+                "mean_regret": mean_regret,
                 "regret_ci_bonferroni": interval,
-                "mean_within_target": mean(risks) <= epsilon,
+                "mean_within_target": mean_regret <= epsilon,
                 "non_rejection": interval[0] <= epsilon,
                 "fraction_exceeding_epsilon": mean(float(r > epsilon) for r in risks),
                 "regret_quantiles": {str(p): quantile(risks, p) for p in (0.05, 0.5, 0.95)},
-                "mean_quality": mean(r["quality"] for r in observations),
-                "mean_cost_usd": float(mean(exact_fraction(r["cost_usd"]) for r in observations)),
-                "mean_savings_vs_strong": mean(r["savings_vs_strong"] for r in observations),
-                "mean_strong_fraction": float(
-                    mean(exact_fraction(r["strong_fraction"]) for r in observations)
-                ),
+                **{
+                    "mean_" + field: float(exact_mean(r[field] for r in observations))
+                    for field in METRIC_FIELDS
+                    if field != "regret"
+                },
                 "mean_threshold": mean(r["threshold"] for r in observations),
             }
         )

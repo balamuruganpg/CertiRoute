@@ -36,6 +36,8 @@ from eval.fixtures import read_fixture, read_pricing
 from eval.manifest import read_manifest
 from eval.offline import code_provenance, compare, dataset_for, split_rows, write_json
 
+METRIC_FIELDS = ("regret", "quality", "cost_usd", "savings_vs_strong", "strong_fraction")
+
 
 class StudyConfig(ConfigModel):
     repeats: int = Field(default=1000, ge=2)
@@ -108,8 +110,8 @@ def policy_metrics(
     if strong_cost <= 0:
         raise ValueError("Positive strong baseline cost required.")
     return {
-        "quality": float(quality / len(rows)),
-        "regret": float(regret / len(rows)),
+        "quality": ExactFloat(quality / len(rows)),
+        "regret": ExactFloat(regret / len(rows)),
         "cost_usd": ExactFloat(cost / len(rows) if per_request else cost),
         "savings_vs_strong": ExactFloat(1 - cost / strong_cost),
         "strong_fraction": ExactFloat(strong_count / len(rows)),
@@ -188,9 +190,10 @@ def mean_interval[Number: (float, Fraction)](
     """
     if len(values) < 2 or comparisons < 1:
         raise ValueError("Need at least two draws and a positive comparison count.")
-    center = float(mean(values))
+    exact_values = [exact_fraction(value) for value in values]
+    center = float(mean(exact_values))
     z = NormalDist().inv_cdf(1 - (1 - confidence) / (2 * comparisons))
-    half = z * stdev(values) / math.sqrt(len(values))
+    half = z * stdev(exact_values) / math.sqrt(len(values))
     lower, upper = center - half, center + half
     if bounds:
         lower, upper = max(bounds[0], lower), min(bounds[1], upper)
@@ -211,7 +214,7 @@ def summarize(
     groups: dict[tuple[str, float | None, float | None], list[dict[str, Any]]] = defaultdict(list)
     for draw in draws:
         for row in draw["policies"]:
-            row = restore_exact_fields(row, "cost_usd", "savings_vs_strong", "strong_fraction")
+            row = restore_exact_fields(row, *METRIC_FIELDS)
             groups[(row["policy"], row.get("epsilon"), row.get("probability"))].append(row)
     summaries = []
     for (policy, epsilon, probability), rows in groups.items():
@@ -223,7 +226,7 @@ def summarize(
                 "epsilon": epsilon,
                 "probability": probability,
                 "repeats": len(rows),
-                "mean_regret": mean(risks),
+                "mean_regret": float(exact_mean(risks)),
                 "regret_ci": mean_interval(risks, study.confidence, bounds=(0, 1)),
                 "regret_ci_bonferroni": adjusted,
                 "regret_quantiles": {str(p): quantile(risks, p) for p in (0.05, 0.5, 0.95)},
@@ -232,7 +235,7 @@ def summarize(
                     str(e): sum(risk > e for risk in risks) / len(risks) for e in epsilons
                 },
                 "non_rejection": adjusted[0] <= epsilon if epsilon is not None else None,
-                "mean_quality": mean(r["quality"] for r in rows),
+                "mean_quality": float(exact_mean(r["quality"] for r in rows)),
                 "mean_cost_usd": float(exact_mean(r["cost_usd"] for r in rows)),
                 "mean_savings_vs_strong": float(exact_mean(r["savings_vs_strong"] for r in rows)),
                 "mean_strong_fraction": float(exact_mean(r["strong_fraction"] for r in rows)),
@@ -262,10 +265,7 @@ def write_draws(path: Path, draws: list[dict[str, Any]]) -> None:
         for draw in draws:
             record = {
                 **draw,
-                "policies": [
-                    exact_record(row, "cost_usd", "savings_vs_strong", "strong_fraction")
-                    for row in draw["policies"]
-                ],
+                "policies": [exact_record(row, *METRIC_FIELDS) for row in draw["policies"]],
             }
             target.write(json.dumps(record, sort_keys=True, allow_nan=False) + "\n")
 
