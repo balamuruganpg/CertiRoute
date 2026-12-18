@@ -10,6 +10,7 @@ import platform
 import secrets
 import subprocess
 from datetime import UTC, datetime
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +25,7 @@ from certiroute.provenance import content_hash, model_identity
 from certiroute.router.predictor import load_predictor, save_weights
 from certiroute.router.scope import with_generation_defaults
 from eval.calibrate import PairedDataset
+from eval.exact_values import exact_fraction
 from eval.fit_router import fit_router
 from eval.fixtures import FixtureRow, Pricing, TokenCounts, read_fixture, read_pricing
 from eval.manifest import DatasetManifest, read_manifest
@@ -128,8 +130,12 @@ async def compare(
     )
     observations: list[dict[str, Any]] = []
     summaries: list[dict[str, Any]] = []
-    strong_cost = math.fsum(
-        pricing.models[config.models.strong.model].cost(r.strong_usage) for r in rows
+    strong_cost = sum(
+        (
+            exact_fraction(pricing.models[config.models.strong.model].cost(r.strong_usage))
+            for r in rows
+        ),
+        start=Fraction(0),
     )
     if strong_cost <= 0:
         raise ValueError("Strong baseline cost must be positive for savings comparison.")
@@ -182,7 +188,9 @@ async def compare(
                     }
                     observations.append(observation)
                     selected.append(observation)
-                total_cost = math.fsum(x["cost_usd"] for x in selected)
+                total_cost = sum(
+                    (exact_fraction(x["cost_usd"]) for x in selected), start=Fraction(0)
+                )
                 summaries.append(
                     {
                         "policy": policy,
@@ -190,8 +198,8 @@ async def compare(
                         "n": len(rows),
                         "quality": math.fsum(x["quality"] for x in selected) / len(rows),
                         "regret": math.fsum(x["regret"] for x in selected) / len(rows),
-                        "cost_usd": total_cost,
-                        "savings_vs_strong": 1 - total_cost / strong_cost,
+                        "cost_usd": float(total_cost),
+                        "savings_vs_strong": float(1 - total_cost / strong_cost),
                         "strong_fraction": sum(x["tier"] == "strong" for x in selected) / len(rows),
                     }
                 )

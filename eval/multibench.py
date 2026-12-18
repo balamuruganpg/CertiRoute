@@ -3,9 +3,9 @@
 import argparse
 import hashlib
 import json
-from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
+from statistics import mean
 from typing import Any
 
 from certiroute.calibration.artifact import (
@@ -21,6 +21,7 @@ from certiroute.router.policy import certification, route
 from certiroute.router.predictor import LearnedPredictor, save_weights
 from certiroute.router.scope import with_generation_defaults
 from eval.benchmarks import BenchmarkRow, portfolio_metrics, read_benchmark
+from eval.exact_values import ExactFloat, exact_fraction
 from eval.fit_router import fit_router
 from eval.fixtures import TokenPrice
 from eval.offline import code_provenance, write_json
@@ -186,7 +187,7 @@ def run_task(name: str, data: Path, out: Path, repeats: int, seed: int) -> dict[
             if decision.tier != wanted or decision.reason != reason:
                 raise ValueError("Gateway and evaluation decisions differ")
     write_json(out / "config.json", config.model_dump(mode="json"))
-    write_json(out / "pool-scores.json", [asdict(row) for row in scores])
+    write_json(out / "pool-scores.json", [row.to_record() for row in scores])
     write_json(
         out / "split-manifest.json",
         {
@@ -242,7 +243,9 @@ def run(data: Path, out: Path, repeats: int = 1000, seed: int = 42) -> dict[str,
                 {
                     **original,
                     **metric,
-                    "strong_fraction": sum(p["strong_fraction"] for p in parts) / 3,
+                    "strong_fraction": ExactFloat(
+                        mean(exact_fraction(p["strong_fraction"]) for p in parts)
+                    ),
                 }
             )
         combined.append({"repeat": repeat, "policies": policies})

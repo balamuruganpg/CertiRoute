@@ -24,6 +24,7 @@ from certiroute.provenance import content_hash
 from certiroute.router.features import extract_features
 from certiroute.router.policy import certification
 from certiroute.router.predictor import LearnedPredictor, save_weights
+from eval.exact_values import ExactFloat, exact_fraction
 from eval.fit_router import fit_router
 from eval.fixtures import read_fixture, read_pricing
 from eval.manifest import read_manifest
@@ -62,6 +63,24 @@ class ScoredRow:
     def regret(self) -> float:
         return max(0.0, self.q_strong - self.q_cheap)
 
+    def to_record(self) -> dict[str, Any]:
+        """Persist modeled costs alongside their float views for downstream replay."""
+        record = asdict(self)
+        for field in ("cheap_cost", "strong_cost"):
+            value = record[field]
+            if isinstance(value, ExactFloat) and value.exact != Fraction(value):
+                record[field + "_exact"] = str(value.exact)
+        return record
+
+    @classmethod
+    def from_record(cls, record: dict[str, Any]) -> "ScoredRow":
+        values = record.copy()
+        for field in ("cheap_cost", "strong_cost"):
+            exact = values.pop(field + "_exact", None)
+            if exact is not None:
+                values[field] = ExactFloat(Fraction(exact))
+        return cls(**values)
+
 
 def draw_split(size: int, n_cal: int, seed: int, repeat: int) -> tuple[list[int], list[int]]:
     if not 0 < n_cal < size:
@@ -84,9 +103,9 @@ def policy_metrics(
     for row, p in zip(rows, probabilities, strict=True):
         cheap_weight = Fraction(p)
         strong_weight = 1 - cheap_weight
-        row_strong_cost = Fraction(row.strong_cost)
+        row_strong_cost = exact_fraction(row.strong_cost)
         strong_cost += row_strong_cost
-        cost += cheap_weight * Fraction(row.cheap_cost) + strong_weight * row_strong_cost
+        cost += cheap_weight * exact_fraction(row.cheap_cost) + strong_weight * row_strong_cost
         quality += cheap_weight * Fraction(row.q_cheap) + strong_weight * Fraction(row.q_strong)
         regret += cheap_weight * Fraction(row.regret)
         strong_count += strong_weight
@@ -95,9 +114,9 @@ def policy_metrics(
     return {
         "quality": float(quality / len(rows)),
         "regret": float(regret / len(rows)),
-        "cost_usd": float(cost / len(rows) if per_request else cost),
+        "cost_usd": ExactFloat(cost / len(rows) if per_request else cost),
         "savings_vs_strong": float(1 - cost / strong_cost),
-        "strong_fraction": float(strong_count / len(rows)),
+        "strong_fraction": ExactFloat(strong_count / len(rows)),
     }
 
 
@@ -217,9 +236,11 @@ def summarize(
                 },
                 "non_rejection": adjusted[0] <= epsilon if epsilon is not None else None,
                 "mean_quality": mean(r["quality"] for r in rows),
-                "mean_cost_usd": mean(r["cost_usd"] for r in rows),
+                "mean_cost_usd": float(mean(exact_fraction(r["cost_usd"]) for r in rows)),
                 "mean_savings_vs_strong": mean(r["savings_vs_strong"] for r in rows),
-                "mean_strong_fraction": mean(r["strong_fraction"] for r in rows),
+                "mean_strong_fraction": float(
+                    mean(exact_fraction(r["strong_fraction"]) for r in rows)
+                ),
             }
         )
     comparisons = []
@@ -297,7 +318,7 @@ def run(
                 prompt_key=content_hash(row.request["messages"]),
             )
         )
-    write_json(out / "pool-scores.json", [asdict(row) for row in scored])
+    write_json(out / "pool-scores.json", [row.to_record() for row in scored])
     split_manifest = {
         "train_ids": [r.id for r in train],
         "pool_ids": [r.id for r in pool],

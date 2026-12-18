@@ -5,7 +5,6 @@ import hashlib
 import json
 import random
 from collections import defaultdict
-from dataclasses import asdict
 from pathlib import Path
 from statistics import mean, median
 from typing import Any
@@ -18,6 +17,7 @@ from certiroute.config import ConfigModel, load_config
 from certiroute.provenance import content_hash
 from certiroute.router.features import extract_features
 from certiroute.router.predictor import LearnedPredictor, save_weights
+from eval.exact_values import exact_fraction
 from eval.fit_router import fit_router
 from eval.fixtures import read_fixture, read_pricing
 from eval.manifest import read_manifest
@@ -158,7 +158,7 @@ def run(
                 pricing.models[config.models.strong.model].cost(row.strong_usage),
             )
         )
-    write_json(out / "pool-scores.json", [asdict(row) for row in scored])
+    write_json(out / "pool-scores.json", [row.to_record() for row in scored])
     write_json(
         out / "split-manifest.json",
         {
@@ -224,9 +224,11 @@ def run(
                 "fraction_exceeding_epsilon": mean(float(r > epsilon) for r in risks),
                 "regret_quantiles": {str(p): quantile(risks, p) for p in (0.05, 0.5, 0.95)},
                 "mean_quality": mean(r["quality"] for r in observations),
-                "mean_cost_usd": mean(r["cost_usd"] for r in observations),
+                "mean_cost_usd": float(mean(exact_fraction(r["cost_usd"]) for r in observations)),
                 "mean_savings_vs_strong": mean(r["savings_vs_strong"] for r in observations),
-                "mean_strong_fraction": mean(r["strong_fraction"] for r in observations),
+                "mean_strong_fraction": float(
+                    mean(exact_fraction(r["strong_fraction"]) for r in observations)
+                ),
                 "mean_threshold": mean(r["threshold"] for r in observations),
             }
         )

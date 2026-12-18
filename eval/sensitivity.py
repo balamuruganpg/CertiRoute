@@ -7,7 +7,6 @@ import json
 import math
 from bisect import bisect_right
 from collections import defaultdict
-from dataclasses import asdict
 from datetime import UTC, datetime
 from fractions import Fraction
 from pathlib import Path
@@ -22,6 +21,7 @@ from certiroute.config import ConfigModel, GatewayConfig, load_config
 from certiroute.provenance import content_hash
 from certiroute.router.features import extract_features
 from certiroute.router.predictor import LearnedPredictor, save_weights
+from eval.exact_values import exact_fraction
 from eval.fit_router import fit_router
 from eval.fixtures import read_fixture, read_pricing
 from eval.manifest import read_manifest
@@ -92,7 +92,7 @@ class TestCurve:
         ordered = sorted(zip(scores, rows, strict=True), key=lambda pair: pair[0])
         self.scores = [score for score, _ in ordered]
         self.n = len(rows)
-        total_cost = sum((Fraction(row.strong_cost) for row in rows), start=Fraction(0))
+        total_cost = sum((exact_fraction(row.strong_cost) for row in rows), start=Fraction(0))
         self.strong_cost = total_cost
         if self.strong_cost <= 0:
             raise ValueError("Strong cost must be positive.")
@@ -106,7 +106,7 @@ class TestCurve:
             self.loss[index] = self.loss[index + 1] + Fraction(row.regret)
             total_quality += Fraction(row.q_cheap) - Fraction(row.q_strong)
             self.qualities[index] = total_quality
-            total_cost += Fraction(row.cheap_cost) - Fraction(row.strong_cost)
+            total_cost += exact_fraction(row.cheap_cost) - exact_fraction(row.strong_cost)
             self.costs[index] = total_cost
 
     def at(self, threshold: float) -> dict[str, float]:
@@ -331,7 +331,7 @@ def run(
                 }
                 write_json(
                     seed_dir / "pool-scores.json",
-                    {"rows": [asdict(r) for r in scored], "random_rankings": rankings},
+                    {"rows": [r.to_record() for r in scored], "random_rankings": rankings},
                 )
                 split_manifest = {
                     "training_seed": training_seed,

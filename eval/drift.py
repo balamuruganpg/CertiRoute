@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import random
+from fractions import Fraction
 from pathlib import Path
 from statistics import mean
 from typing import Any
@@ -11,6 +12,7 @@ from typing import Any
 from certiroute.calibration.crc import crc_lambda
 from certiroute.monitor.drift import score_shift
 from certiroute.provenance import content_hash
+from eval.exact_values import ExactFloat, exact_fraction
 from eval.offline import code_provenance, write_json
 from eval.repeated import ScoredRow, mean_interval, policy_metrics
 
@@ -24,7 +26,7 @@ def run(source: Path, out: Path, repeats: int = 1000) -> dict[str, Any]:
     for name, data in [("pool-scores.json", raw), ("split-manifest.json", split_raw)]:
         if evidence["hashes"][name] != hashlib.sha256(data).hexdigest():
             raise ValueError("Source study evidence hash mismatch")
-    rows = [ScoredRow(**r) for r in json.loads(raw)]
+    rows = [ScoredRow.from_record(r) for r in json.loads(raw)]
     splits = json.loads(split_raw)
     domains = splits["domain_indices"]
     if any(len(set(indices)) < 300 for indices in domains.values()):
@@ -32,7 +34,7 @@ def run(source: Path, out: Path, repeats: int = 1000) -> dict[str, Any]:
     out.mkdir(parents=True, exist_ok=False)
     results = []
     for source_domain, target_domain in [("long", "short"), ("short", "long")]:
-        draws = []
+        draws: list[dict[str, Any]] = []
         for repeat in range(repeats):
             partitions = {}
             for domain, indices in domains.items():
@@ -54,6 +56,10 @@ def run(source: Path, out: Path, repeats: int = 1000) -> dict[str, Any]:
             before = policy_metrics(holdout, [float(r.score > old) for r in holdout])
             after = policy_metrics(holdout, [float(r.score > new) for r in holdout])
             deployed = after if alarm["detected"] else before
+            audit_cheap_cost = sum((exact_fraction(r.cheap_cost) for r in audit), start=Fraction(0))
+            audit_strong_cost = sum(
+                (exact_fraction(r.strong_cost) for r in audit), start=Fraction(0)
+            )
             draws.append(
                 {
                     "repeat": repeat,
@@ -65,8 +71,8 @@ def run(source: Path, out: Path, repeats: int = 1000) -> dict[str, Any]:
                     "detector_policy": deployed,
                     "source_threshold": old,
                     "target_threshold": new,
-                    "audit_incremental_cost_usd": sum(r.cheap_cost for r in audit),
-                    "audit_total_pair_cost_usd": sum(r.cheap_cost + r.strong_cost for r in audit),
+                    "audit_incremental_cost_usd": float(audit_cheap_cost),
+                    "audit_total_pair_cost_usd": ExactFloat(audit_cheap_cost + audit_strong_cost),
                     "partition_sha256": content_hash(partitions),
                 }
             )
@@ -88,7 +94,9 @@ def run(source: Path, out: Path, repeats: int = 1000) -> dict[str, Any]:
             "false_alarm_rate": mean(float(d["false_alarm"]) for d in draws),
             "detection_delay_requests_if_detected": 100,
             "additional_audit_requests_before_reactivation": 100,
-            "mean_audit_pair_cost_usd": mean(d["audit_total_pair_cost_usd"] for d in draws),
+            "mean_audit_pair_cost_usd": float(
+                mean(exact_fraction(d["audit_total_pair_cost_usd"]) for d in draws)
+            ),
         }
         for arm in ("before", "recalibrated", "detector_policy"):
             risks = [d[arm]["regret"] for d in draws]
