@@ -71,45 +71,49 @@ def draw_split(size: int, n_cal: int, seed: int, repeat: int) -> tuple[list[int]
     return order[:n_cal], order[n_cal:]
 
 
-def policy_metrics(rows: list[ScoredRow], probabilities: list[float]) -> dict[str, float]:
-    """Realized metrics for 0/1 policies; exact routing expectations for random mixes."""
+def policy_metrics(
+    rows: list[ScoredRow], probabilities: list[float], *, per_request: bool = False
+) -> dict[str, float]:
+    """Exact routing expectations, with total or per-request cost in USD."""
     if not rows or len(rows) != len(probabilities):
         raise ValueError("Need matching nonempty rows and probabilities.")
     if any(not math.isfinite(p) or not 0 <= p <= 1 for p in probabilities):
         raise ValueError("Invalid cheap-routing probability.")
-    pairs = list(zip(rows, probabilities, strict=True))
-    strong_cost = math.fsum(row.strong_cost for row in rows)
+    # Keep weighted terms and totals exact until the final ratios and means are computed.
+    strong_cost = cost = quality = regret = strong_count = Fraction(0)
+    for row, p in zip(rows, probabilities, strict=True):
+        cheap_weight = Fraction(p)
+        strong_weight = 1 - cheap_weight
+        row_strong_cost = Fraction(row.strong_cost)
+        strong_cost += row_strong_cost
+        cost += cheap_weight * Fraction(row.cheap_cost) + strong_weight * row_strong_cost
+        quality += cheap_weight * Fraction(row.q_cheap) + strong_weight * Fraction(row.q_strong)
+        regret += cheap_weight * Fraction(row.regret)
+        strong_count += strong_weight
     if strong_cost <= 0:
         raise ValueError("Positive strong baseline cost required.")
-    if all(p in (0, 1) for p in probabilities):
-        cost = math.fsum(row.cheap_cost if p else row.strong_cost for row, p in pairs)
-    else:
-        # Preserve both weighted charges, including subnormal contributions,
-        # until the entire expected cost has been summed.
-        expected_cost = Fraction(0)
-        for row, p in pairs:
-            weight = Fraction(p)
-            cheap_charge = weight * Fraction(row.cheap_cost)
-            strong_charge = (1 - weight) * Fraction(row.strong_cost)
-            expected_cost += cheap_charge + strong_charge
-        cost = float(expected_cost)
     return {
-        "quality": math.fsum(p * row.q_cheap + (1 - p) * row.q_strong for row, p in pairs)
-        / len(rows),
-        "regret": math.fsum(p * row.regret for row, p in pairs) / len(rows),
-        "cost_usd": cost,
-        "savings_vs_strong": 1 - cost / strong_cost,
-        "strong_fraction": 1 - math.fsum(probabilities) / len(rows),
+        "quality": float(quality / len(rows)),
+        "regret": float(regret / len(rows)),
+        "cost_usd": float(cost / len(rows) if per_request else cost),
+        "savings_vs_strong": float(1 - cost / strong_cost),
+        "strong_fraction": float(strong_count / len(rows)),
     }
 
 
 def evaluate_draw(
-    calibration: list[ScoredRow], test: list[ScoredRow], epsilons: list[float], study: StudyConfig
+    calibration: list[ScoredRow],
+    test: list[ScoredRow],
+    epsilons: list[float],
+    study: StudyConfig,
+    *,
+    per_request: bool = False,
 ) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
 
     def add(policy: str, probabilities: list[float], **parameters: Any) -> None:
-        results.append({"policy": policy, **parameters, **policy_metrics(test, probabilities)})
+        metrics = policy_metrics(test, probabilities, per_request=per_request)
+        results.append({"policy": policy, **parameters, **metrics})
 
     add("cheap-only", [1.0] * len(test))
     add("strong-only", [0.0] * len(test))

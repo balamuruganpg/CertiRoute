@@ -3,6 +3,7 @@
 import hashlib
 import json
 import re
+from fractions import Fraction
 from pathlib import Path
 from statistics import mean
 from typing import Any
@@ -56,9 +57,12 @@ def portfolio_metrics(tasks: list[dict[str, float]]) -> dict[str, float]:
     """Equal task weights; input costs are per request, not per differently sized test set."""
     if not tasks or any(t["strong_cost_usd"] <= 0 for t in tasks):
         raise ValueError("Positive strong costs required")
-    result = {
-        key: mean(t[key] for t in tasks)
-        for key in ("quality", "regret", "cost_usd", "strong_cost_usd")
+    cost = sum((Fraction(t["cost_usd"]) for t in tasks), start=Fraction(0))
+    strong_cost = sum((Fraction(t["strong_cost_usd"]) for t in tasks), start=Fraction(0))
+    return {
+        "quality": mean(t["quality"] for t in tasks),
+        "regret": mean(t["regret"] for t in tasks),
+        "cost_usd": float(cost / len(tasks)),
+        "strong_cost_usd": float(strong_cost / len(tasks)),
+        "savings_vs_strong": float(1 - cost / strong_cost),
     }
-    result["savings_vs_strong"] = 1 - result["cost_usd"] / result["strong_cost_usd"]
-    return result

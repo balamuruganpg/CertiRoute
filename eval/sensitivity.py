@@ -93,30 +93,30 @@ class TestCurve:
         self.scores = [score for score, _ in ordered]
         self.n = len(rows)
         total_cost = sum((Fraction(row.strong_cost) for row in rows), start=Fraction(0))
-        self.strong_cost = float(total_cost)
+        self.strong_cost = total_cost
         if self.strong_cost <= 0:
             raise ValueError("Strong cost must be positive.")
-        self.strong_quality = math.fsum(row.q_strong for row in rows)
-        self.loss = [0.0] * (self.n + 1)
-        self.quality_delta = [0.0] * (self.n + 1)
-        # Keep exact selected totals while switching rows from strong to cheap.
-        # Rounded deltas can cancel the smaller charge when prices differ greatly.
+        total_quality = sum((Fraction(row.q_strong) for row in rows), start=Fraction(0))
+        self.loss = [Fraction(0)] * (self.n + 1)
+        # Exact selected totals avoid cancellation while switching rows from strong to cheap.
+        self.qualities = [total_quality] * (self.n + 1)
         self.costs = [total_cost] * (self.n + 1)
         for index in range(self.n - 1, -1, -1):
             row = ordered[index][1]
-            self.loss[index] = self.loss[index + 1] + row.regret
-            self.quality_delta[index] = self.quality_delta[index + 1] + row.q_cheap - row.q_strong
+            self.loss[index] = self.loss[index + 1] + Fraction(row.regret)
+            total_quality += Fraction(row.q_cheap) - Fraction(row.q_strong)
+            self.qualities[index] = total_quality
             total_cost += Fraction(row.cheap_cost) - Fraction(row.strong_cost)
             self.costs[index] = total_cost
 
     def at(self, threshold: float) -> dict[str, float]:
         index = bisect_right(self.scores, threshold)
-        cost = float(self.costs[index])
+        cost = self.costs[index]
         return {
-            "regret": self.loss[index] / self.n,
-            "quality": (self.strong_quality + self.quality_delta[index]) / self.n,
-            "cost_usd": cost,
-            "savings_vs_strong": 1 - cost / self.strong_cost,
+            "regret": float(self.loss[index] / self.n),
+            "quality": float(self.qualities[index] / self.n),
+            "cost_usd": float(cost),
+            "savings_vs_strong": float(1 - cost / self.strong_cost),
             "strong_fraction": index / self.n,
         }
 

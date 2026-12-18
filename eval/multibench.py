@@ -138,10 +138,8 @@ def run_task(name: str, data: Path, out: Path, repeats: int, seed: int) -> dict[
     for repeat in range(repeats):
         cal, test = draw_split(len(pool), n_cal, seed, repeat)
         policies = evaluate_draw(
-            [scores[i] for i in cal], [scores[i] for i in test], EPSILONS, study
+            [scores[i] for i in cal], [scores[i] for i in test], EPSILONS, study, per_request=True
         )
-        for policy in policies:
-            policy["cost_usd"] /= len(test)
         draws.append(
             {"repeat": repeat, "partition_sha256": content_hash([cal, test]), "policies": policies}
         )
