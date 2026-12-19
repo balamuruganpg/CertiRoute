@@ -25,7 +25,7 @@ from certiroute.provenance import content_hash, model_identity
 from certiroute.router.predictor import load_predictor, save_weights
 from certiroute.router.scope import with_generation_defaults
 from eval.calibrate import PairedDataset
-from eval.exact_values import exact_fraction
+from eval.exact_values import exact_fraction, exact_record
 from eval.fit_router import fit_router
 from eval.fixtures import FixtureRow, Pricing, TokenCounts, read_fixture, read_pricing
 from eval.manifest import DatasetManifest, read_manifest
@@ -186,7 +186,7 @@ async def compare(
                         "score": response.headers["x-certiroute-score"],
                         "calibration_id": response.headers["x-certiroute-calibration-id"],
                     }
-                    observations.append(observation)
+                    observations.append(exact_record(observation, "cost_usd"))
                     selected.append(observation)
                 total_cost = sum(
                     (exact_fraction(x["cost_usd"]) for x in selected), start=Fraction(0)

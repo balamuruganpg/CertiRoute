@@ -11,7 +11,7 @@ from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from fractions import Fraction
 from pathlib import Path
-from statistics import NormalDist, mean, stdev
+from statistics import NormalDist, mean, variance
 from typing import Any
 
 import yaml
@@ -177,6 +177,39 @@ def _zero_regret_features(calibration: list[ScoredRow]) -> dict[str, list[str]]:
     }
 
 
+def _endpoint_float(value: Fraction) -> float:
+    try:
+        return float(value)
+    except OverflowError:
+        return math.inf if value > 0 else -math.inf
+
+
+def _interval_endpoints(center: Fraction, half_squared: Fraction) -> tuple[float, float]:
+    # sqrt(p/q) = sqrt(p*q)/q. Handle rational roots exactly, including
+    # endpoints that land on a float rounding midpoint.
+    denominator = half_squared.denominator
+    radicand = half_squared.numerator * denominator
+    root = math.isqrt(radicand)
+    if root * root == radicand:
+        half = Fraction(root, denominator)
+        return _endpoint_float(center - half), _endpoint_float(center + half)
+
+    # Bound the irrational root by refining integer square roots until both
+    # bounds give the same rounded endpoints, including the sign of zero.
+    precision = 0
+    while True:
+        low = Fraction(root, denominator << precision)
+        high = Fraction(root + 1, denominator << precision)
+        lower, upper = _endpoint_float(center - high), _endpoint_float(center + high)
+        if (
+            lower.hex() == _endpoint_float(center - low).hex()
+            and upper.hex() == _endpoint_float(center + low).hex()
+        ):
+            return lower, upper
+        precision = max(64, precision * 2)
+        root = math.isqrt(radicand << (2 * precision))
+
+
 def mean_interval[Number: (float, Fraction)](
     values: list[Number],
     confidence: float = 0.95,
@@ -191,10 +224,12 @@ def mean_interval[Number: (float, Fraction)](
     if len(values) < 2 or comparisons < 1:
         raise ValueError("Need at least two draws and a positive comparison count.")
     exact_values = [exact_fraction(value) for value in values]
-    center = float(mean(exact_values))
+    center = mean(exact_values)
     z = NormalDist().inv_cdf(1 - (1 - confidence) / (2 * comparisons))
-    half = z * stdev(exact_values) / math.sqrt(len(values))
-    lower, upper = center - half, center + half
+    half_squared = Fraction(z) ** 2 * variance(exact_values) / len(values)
+    lower, upper = _interval_endpoints(center, half_squared)
+    if z < 0:
+        lower, upper = upper, lower
     if bounds:
         lower, upper = max(bounds[0], lower), min(bounds[1], upper)
     return [lower, upper]
