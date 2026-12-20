@@ -327,7 +327,7 @@ def summarize(
                     "regret_ci": mean_interval(risks, study.confidence, bounds=(0, 1)),
                     "regret_ci_bonferroni": adjusted,
                     "regret_quantiles": {str(p): quantile(risks, p) for p in (0.05, 0.5, 0.95)},
-                    "max_regret": max(risks),
+                    "max_regret": max(risks, key=exact_fraction),
                     "fraction_exceeding_epsilon": {
                         str(e): sum(exact_fraction(risk) > e for risk in risks) / len(risks)
                         for e in epsilons
@@ -341,7 +341,8 @@ def summarize(
                         exact_mean(r["savings_vs_strong"] for r in rows)
                     ),
                     "mean_strong_fraction": float(exact_mean(r["strong_fraction"] for r in rows)),
-                }
+                },
+                "max_regret",
             )
         )
     comparisons = []

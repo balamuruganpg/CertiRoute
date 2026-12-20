@@ -33,19 +33,41 @@ def exact_mean(values: Iterable[float]) -> ExactFloat:
     return ExactFloat(mean(exact_fraction(value) for value in values))
 
 
+def _exact_sidecar(value: object) -> str | None:
+    if isinstance(value, ExactFloat) and value.exact != Fraction(value):
+        try:
+            return str(value.exact)
+        except ValueError:
+            # Means of many distinct ratios can exceed the integer string limit.
+            return f"{Decimal(value.exact.numerator)}/{Decimal(value.exact.denominator)}"
+    return None
+
+
+def _restore_exact(exact: str) -> ExactFloat:
+    try:
+        fraction = Fraction(exact)
+    except ValueError:
+        numerator, _, denominator = exact.partition("/")
+        if not (numerator.removeprefix("-").isdecimal() and denominator.isdecimal()):
+            raise
+        fraction = Fraction(int(Decimal(numerator)), int(Decimal(denominator)))
+    return ExactFloat(fraction)
+
+
 def exact_record(record: dict[str, Any], *fields: str) -> dict[str, Any]:
     """Keep numeric JSON fields and sidecars for precision lost on rounding."""
     result = record.copy()
     for field in fields:
         value = record[field]
-        if isinstance(value, ExactFloat) and value.exact != Fraction(value):
-            try:
-                result[field + "_exact"] = str(value.exact)
-            except ValueError:
-                # Means of many distinct ratios can exceed the integer string limit.
-                result[field + "_exact"] = (
-                    f"{Decimal(value.exact.numerator)}/{Decimal(value.exact.denominator)}"
-                )
+        if isinstance(value, list):
+            # One sidecar entry per displayed value, with null for exact float views.
+            exact_values = [_exact_sidecar(item) for item in value]
+            if any(item is not None for item in exact_values):
+                result[field + "_exact"] = exact_values
+        else:
+            exact = _exact_sidecar(value)
+            if exact is not None:
+                result[field + "_exact"] = exact
     # Interval endpoints may be irrational. Their direction relative to the
     # displayed float suffices for exact comparisons against float targets.
     for field, value in record.items():
@@ -67,13 +89,11 @@ def restore_exact_fields(record: dict[str, Any], *fields: str) -> dict[str, Any]
                 for value, direction in zip(values[field], directions, strict=True)
             ]
         exact = values.pop(field + "_exact", None)
-        if exact is not None:
-            try:
-                fraction = Fraction(exact)
-            except ValueError:
-                numerator, _, denominator = exact.partition("/")
-                if not (numerator.removeprefix("-").isdecimal() and denominator.isdecimal()):
-                    raise
-                fraction = Fraction(int(Decimal(numerator)), int(Decimal(denominator)))
-            values[field] = ExactFloat(fraction)
+        if isinstance(exact, list):
+            values[field] = [
+                _restore_exact(item) if item is not None else value
+                for value, item in zip(values[field], exact, strict=True)
+            ]
+        elif exact is not None:
+            values[field] = _restore_exact(exact)
     return values

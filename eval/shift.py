@@ -214,24 +214,26 @@ def run(
         mean_regret = exact_mean(risks)
         interval = mean_interval(risks, study.confidence, family, (0, 1))
         summaries.append(
-            {
-                "direction": direction,
-                "arm": arm_name,
-                "epsilon": epsilon,
-                "mean_regret": float(mean_regret),
-                "regret_ci_bonferroni": interval,
-                "mean_within_target": exact_fraction(mean_regret) <= epsilon,
-                "non_rejection": not endpoint_exceeds(interval[0], epsilon),
-                "fraction_exceeding_epsilon": sum(exact_fraction(r) > epsilon for r in risks)
-                / len(risks),
-                "regret_quantiles": {str(p): quantile(risks, p) for p in (0.05, 0.5, 0.95)},
-                **{
-                    "mean_" + field: float(exact_mean(r[field] for r in observations))
-                    for field in METRIC_FIELDS
-                    if field != "regret"
-                },
-                "mean_threshold": mean(r["threshold"] for r in observations),
-            }
+            exact_record(
+                {
+                    "direction": direction,
+                    "arm": arm_name,
+                    "epsilon": epsilon,
+                    "mean_regret": float(mean_regret),
+                    "regret_ci_bonferroni": interval,
+                    "mean_within_target": exact_fraction(mean_regret) <= epsilon,
+                    "non_rejection": not endpoint_exceeds(interval[0], epsilon),
+                    "fraction_exceeding_epsilon": sum(exact_fraction(r) > epsilon for r in risks)
+                    / len(risks),
+                    "regret_quantiles": {str(p): quantile(risks, p) for p in (0.05, 0.5, 0.95)},
+                    **{
+                        "mean_" + field: float(exact_mean(r[field] for r in observations))
+                        for field in METRIC_FIELDS
+                        if field != "regret"
+                    },
+                    "mean_threshold": mean(r["threshold"] for r in observations),
+                }
+            )
         )
     result = {
         "kind": "offline_within_gsm8k_length_shift",

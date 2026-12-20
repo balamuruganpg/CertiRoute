@@ -89,7 +89,9 @@ def empirical_lambda(scores: list[float], regrets: list[float], epsilon: float) 
         or not 0 <= epsilon <= 1
     ):
         raise ValueError("Require nonempty matched inputs and epsilon in [0,1].")
-    if any(not math.isfinite(v) or not 0 <= v <= 1 for v in scores + regrets):
+    if any(not math.isfinite(v) or not 0 <= v <= 1 for v in scores) or any(
+        not math.isfinite(v) or not 0 <= exact_fraction(v) <= 1 for v in regrets
+    ):
         raise ValueError("Scores and losses must be finite in [0,1].")
     pairs = sorted(zip(scores, regrets, strict=True))
     ordered_scores = [s for s, _ in pairs]
@@ -244,19 +246,25 @@ def aggregate(
                     for seed in study.training_seeds
                 ]
                 summaries.append(
-                    {
-                        "calibration_size": n_cal,
-                        "epsilon": epsilon,
-                        "policy": policy,
-                        **_average_cells(by_seed),
-                        "seed_mean_regret_range": _exact_range([r["mean_regret"] for r in by_seed]),
-                        "seed_mean_savings_range": _exact_range(
-                            [r["mean_savings_vs_strong"] for r in by_seed]
-                        ),
-                        "non_rejections": sum(r["non_rejection"] for r in selected),
-                        "cell_count": len(selected),
-                        "by_training_seed": by_seed,
-                    }
+                    exact_record(
+                        {
+                            "calibration_size": n_cal,
+                            "epsilon": epsilon,
+                            "policy": policy,
+                            **_average_cells(by_seed),
+                            "seed_mean_regret_range": _exact_range(
+                                [r["mean_regret"] for r in by_seed]
+                            ),
+                            "seed_mean_savings_range": _exact_range(
+                                [r["mean_savings_vs_strong"] for r in by_seed]
+                            ),
+                            "non_rejections": sum(r["non_rejection"] for r in selected),
+                            "cell_count": len(selected),
+                            "by_training_seed": by_seed,
+                        },
+                        "seed_mean_regret_range",
+                        "seed_mean_savings_range",
+                    )
                 )
             pairs = [
                 r for r in comparisons if r["calibration_size"] == n_cal and r["epsilon"] == epsilon
@@ -281,6 +289,7 @@ def aggregate(
                         "pair_count": len(pairs),
                     },
                     "mean_savings_advantage",
+                    "seed_pair_range",
                 )
             )
     return summaries, advantages
