@@ -18,6 +18,24 @@ class ExactFloat(float):
         return result
 
 
+class IntervalEndpoint(float):
+    """Rounded interval endpoint with its ordering relative to the float view."""
+
+    direction: int
+
+    def __new__(cls, value: float | Fraction, direction: int = 0) -> Self:
+        result = super().__new__(cls, float(value))
+        result.direction = direction
+        return result
+
+
+def endpoint_exceeds(endpoint: float, target: float) -> bool:
+    """Compare the underlying endpoint to a binary64 target before rounding."""
+    return endpoint > target or (
+        endpoint == target and isinstance(endpoint, IntervalEndpoint) and endpoint.direction > 0
+    )
+
+
 def exact_fraction(value: float | Fraction) -> Fraction:
     """Use retained precision when available, including for values rounded to zero."""
     return value.exact if isinstance(value, ExactFloat) else Fraction(value)
@@ -29,7 +47,7 @@ def exact_mean(values: Iterable[float]) -> ExactFloat:
 
 
 def exact_record(record: dict[str, Any], *fields: str) -> dict[str, Any]:
-    """Keep numeric JSON fields and add rational strings for rounded values."""
+    """Keep numeric JSON fields and sidecars for precision lost on rounding."""
     result = record.copy()
     for field in fields:
         value = record[field]
@@ -41,6 +59,13 @@ def exact_record(record: dict[str, Any], *fields: str) -> dict[str, Any]:
                 result[field + "_exact"] = (
                     f"{Decimal(value.exact.numerator)}/{Decimal(value.exact.denominator)}"
                 )
+    # Interval endpoints may be irrational. Their direction relative to the
+    # displayed float suffices for exact comparisons against float targets.
+    for field, value in record.items():
+        if isinstance(value, list) and any(isinstance(v, IntervalEndpoint) for v in value):
+            directions = [v.direction if isinstance(v, IntervalEndpoint) else 0 for v in value]
+            if any(directions):
+                result[field + "_endpoint_directions"] = directions
     return result
 
 
@@ -48,6 +73,12 @@ def restore_exact_fields(record: dict[str, Any], *fields: str) -> dict[str, Any]
     """Read exact sidecars when present, accepting older float-only records."""
     values = record.copy()
     for field in fields:
+        directions = values.pop(field + "_endpoint_directions", None)
+        if directions is not None:
+            values[field] = [
+                IntervalEndpoint(value, direction)
+                for value, direction in zip(values[field], directions, strict=True)
+            ]
         exact = values.pop(field + "_exact", None)
         if exact is not None:
             try:

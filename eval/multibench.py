@@ -21,7 +21,7 @@ from certiroute.router.policy import certification, route
 from certiroute.router.predictor import LearnedPredictor, save_weights
 from certiroute.router.scope import with_generation_defaults
 from eval.benchmarks import BenchmarkRow, portfolio_metrics, read_benchmark
-from eval.exact_values import ExactFloat, exact_fraction
+from eval.exact_values import ExactFloat, endpoint_exceeds, exact_fraction
 from eval.fit_router import fit_router
 from eval.fixtures import TokenPrice
 from eval.offline import code_provenance, write_json
@@ -264,7 +264,7 @@ def run(data: Path, out: Path, repeats: int = 1000, seed: int = 42) -> dict[str,
                 ]
                 ci = mean_interval(values, comparisons=16, bounds=(0, 1))
                 summary["regret_ci_family16"] = ci
-                summary["non_rejection_family16"] = ci[0] <= summary["epsilon"]
+                summary["non_rejection_family16"] = not endpoint_exceeds(ci[0], summary["epsilon"])
         del task["draws"]
     result = {
         "kind": "task_stratified_finite_pool_crc",

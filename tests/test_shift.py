@@ -3,10 +3,12 @@
 import json
 from dataclasses import replace
 from pathlib import Path
+from statistics import mean
 
 import httpx
 import pytest
 
+from eval.exact_values import endpoint_exceeds, exact_fraction, restore_exact_fields
 from eval.repeated import ScoredRow
 from eval.shift import ShiftConfig, evaluate_transfer, partition_domains, question_length, run
 
@@ -74,8 +76,15 @@ def test_shift_run_is_offline_reproducible_and_records_every_arm(tmp_path, monke
     splits = json.loads((tmp_path / "a/split-manifest.json").read_text())
     assert set(splits["train_ids"]).isdisjoint(splits["pool_ids"])
     assert set(splits["domains"]["short"]).isdisjoint(splits["domains"]["long"])
+    draws = [json.loads(line) for line in (tmp_path / "a/draws.jsonl").read_text().splitlines()]
     for summary in first["summaries"]:
-        assert summary["mean_within_target"] == (summary["mean_regret"] <= summary["epsilon"])
+        risks = [
+            exact_fraction(restore_exact_fields(row, "regret")["regret"])
+            for draw in draws
+            for row in draw["policies"]
+            if all(row[k] == summary[k] for k in ("direction", "arm", "epsilon"))
+        ]
+        assert summary["mean_within_target"] == (mean(risks) <= summary["epsilon"])
         assert summary["non_rejection"] == (
-            summary["regret_ci_bonferroni"][0] <= summary["epsilon"]
+            not endpoint_exceeds(summary["regret_ci_bonferroni"][0], summary["epsilon"])
         )

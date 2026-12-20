@@ -11,6 +11,7 @@ import pytest
 from certiroute.config import GatewayConfig, RouterConfig, load_config
 from certiroute.provenance import overlaps, prompt_signature
 from certiroute.router.predictor import load_predictor, save_weights
+from eval.exact_values import endpoint_exceeds
 from eval.fit_router import fit_router
 from eval.fixtures import read_fixture
 from eval.manifest import read_manifest
@@ -128,4 +129,6 @@ def test_repeated_study_offline_gateway_agreement_and_repeatability(tmp_path, mo
     for row in first["summaries"]:
         assert row["repeats"] == 8
         if row["epsilon"] is not None:
-            assert row["non_rejection"] == (row["regret_ci_bonferroni"][0] <= row["epsilon"])
+            assert row["non_rejection"] == (
+                not endpoint_exceeds(row["regret_ci_bonferroni"][0], row["epsilon"])
+            )

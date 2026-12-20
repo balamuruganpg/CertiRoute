@@ -12,7 +12,7 @@ from typing import Any
 from certiroute.calibration.crc import crc_lambda
 from certiroute.monitor.drift import score_shift
 from certiroute.provenance import content_hash
-from eval.exact_values import ExactFloat, exact_fraction, exact_mean, exact_record
+from eval.exact_values import ExactFloat, endpoint_exceeds, exact_fraction, exact_mean, exact_record
 from eval.offline import code_provenance, write_json
 from eval.repeated import METRIC_FIELDS, ScoredRow, mean_interval, policy_metrics
 
@@ -106,7 +106,7 @@ def run(source: Path, out: Path, repeats: int = 1000) -> dict[str, Any]:
             summary[arm] = {
                 "mean_regret": float(exact_mean(risks)),
                 "regret_ci_family6": ci,
-                "non_rejection": ci[0] <= 0.05,
+                "non_rejection": not endpoint_exceeds(ci[0], 0.05),
                 "mean_savings": float(exact_mean(d[arm]["savings_vs_strong"] for d in draws)),
             }
         results.append(summary)

@@ -23,6 +23,7 @@ from certiroute.router.features import extract_features
 from certiroute.router.predictor import LearnedPredictor, save_weights
 from eval.exact_values import (
     ExactFloat,
+    endpoint_exceeds,
     exact_fraction,
     exact_mean,
     exact_record,
@@ -99,7 +100,7 @@ def empirical_lambda(scores: list[float], regrets: list[float], epsilon: float) 
         middle = (left + right) // 2
         start = bisect_right(ordered_scores, candidates[middle])
         # Include excluded rows as zeros and round the mean only once.
-        if mean([0.0] * start + ordered_regrets[start:]) <= epsilon:
+        if float(exact_mean([0.0] * start + ordered_regrets[start:])) <= epsilon:
             right = middle
         else:
             left = middle + 1
@@ -126,7 +127,7 @@ class TestCurve:
         self.costs = [total_cost] * (self.n + 1)
         for index in range(self.n - 1, -1, -1):
             row = ordered[index][1]
-            self.loss[index] = self.loss[index + 1] + Fraction(row.regret)
+            self.loss[index] = self.loss[index + 1] + exact_fraction(row.regret)
             total_quality += Fraction(row.q_cheap) - Fraction(row.q_strong)
             self.qualities[index] = total_quality
             total_cost += exact_fraction(row.cheap_cost) - exact_fraction(row.strong_cost)
@@ -194,7 +195,7 @@ def summarize_cell(
             "fraction_exceeding_epsilon": ExactFloat(
                 Fraction(sum(exact_fraction(r) > epsilon for r in risks), len(risks))
             ),
-            "non_rejection": adjusted[0] <= epsilon,
+            "non_rejection": not endpoint_exceeds(adjusted[0], epsilon),
         },
         *MEAN_METRICS,
         "fraction_exceeding_epsilon",
@@ -215,7 +216,10 @@ def aggregate(
     study: SensitivityConfig,
     epsilons: list[float],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    comparisons = [restore_exact_fields(row, "mean_savings_advantage") for row in comparisons]
+    comparisons = [
+        restore_exact_fields(row, "mean_savings_advantage", "paired_ci_bonferroni")
+        for row in comparisons
+    ]
     summaries = []
     advantages = []
     for n_cal in study.calibration_sizes:
@@ -273,7 +277,7 @@ def aggregate(
                             exact_fraction(r["mean_savings_advantage"]) > 0 for r in pairs
                         ),
                         "positive_adjusted_ci_pairs": sum(
-                            r["paired_ci_bonferroni"][0] > 0 for r in pairs
+                            endpoint_exceeds(r["paired_ci_bonferroni"][0], 0) for r in pairs
                         ),
                         "pair_count": len(pairs),
                     },

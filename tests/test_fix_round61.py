@@ -147,6 +147,7 @@ def test_positive_pairs_counts_underflowed_exact_savings(replay):
         result = advantages[0]
         assert exact_fraction(restore_exact_fields(result, field)[field]) == diff
         assert result["positive_pairs"] == int(diff > 0)
+        assert result["positive_adjusted_ci_pairs"] == int(diff > 0)
 
 
 @pytest.mark.parametrize(

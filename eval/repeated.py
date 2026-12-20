@@ -26,6 +26,8 @@ from certiroute.router.policy import certification
 from certiroute.router.predictor import LearnedPredictor, save_weights
 from eval.exact_values import (
     ExactFloat,
+    IntervalEndpoint,
+    endpoint_exceeds,
     exact_fraction,
     exact_mean,
     exact_record,
@@ -69,7 +71,7 @@ class ScoredRow:
 
     @property
     def regret(self) -> float:
-        return max(0.0, self.q_strong - self.q_cheap)
+        return ExactFloat(max(Fraction(0), Fraction(self.q_strong) - Fraction(self.q_cheap)))
 
     def to_record(self) -> dict[str, Any]:
         """Persist modeled costs alongside their float views for downstream replay."""
@@ -105,7 +107,7 @@ def policy_metrics(
         strong_cost += row_strong_cost
         cost += cheap_weight * exact_fraction(row.cheap_cost) + strong_weight * row_strong_cost
         quality += cheap_weight * Fraction(row.q_cheap) + strong_weight * Fraction(row.q_strong)
-        regret += cheap_weight * Fraction(row.regret)
+        regret += cheap_weight * exact_fraction(row.regret)
         strong_count += strong_weight
     if strong_cost <= 0:
         raise ValueError("Positive strong baseline cost required.")
@@ -184,6 +186,22 @@ def _endpoint_float(value: Fraction) -> float:
         return math.inf if value > 0 else -math.inf
 
 
+def _rational_endpoint(value: Fraction) -> IntervalEndpoint:
+    rounded = _endpoint_float(value)
+    return IntervalEndpoint(rounded, (value > rounded) - (value < rounded))
+
+
+def _bounded_endpoint(low: Fraction, high: Fraction) -> IntervalEndpoint | None:
+    """Round a strictly bounded endpoint once its float and direction are known."""
+    rounded = _endpoint_float(low)
+    if rounded.hex() == _endpoint_float(high).hex():
+        if low >= rounded:
+            return IntervalEndpoint(rounded, 1)
+        if high <= rounded:
+            return IntervalEndpoint(rounded, -1)
+    return None
+
+
 def _interval_endpoints(center: Fraction, half_squared: Fraction) -> tuple[float, float]:
     # sqrt(p/q) = sqrt(p*q)/q. Handle rational roots exactly, including
     # endpoints that land on a float rounding midpoint.
@@ -192,22 +210,30 @@ def _interval_endpoints(center: Fraction, half_squared: Fraction) -> tuple[float
     root = math.isqrt(radicand)
     if root * root == radicand:
         half = Fraction(root, denominator)
-        return _endpoint_float(center - half), _endpoint_float(center + half)
+        return _rational_endpoint(center - half), _rational_endpoint(center + half)
 
     # Bound the irrational root by refining integer square roots until both
-    # bounds give the same rounded endpoints, including the sign of zero.
+    # bounds give the same rounded endpoints and their exact comparison to
+    # that float (including the sign of zero).
     precision = 0
     while True:
         low = Fraction(root, denominator << precision)
         high = Fraction(root + 1, denominator << precision)
-        lower, upper = _endpoint_float(center - high), _endpoint_float(center + high)
-        if (
-            lower.hex() == _endpoint_float(center - low).hex()
-            and upper.hex() == _endpoint_float(center + low).hex()
-        ):
+        lower = _bounded_endpoint(center - high, center - low)
+        upper = _bounded_endpoint(center + low, center + high)
+        if lower is not None and upper is not None:
             return lower, upper
         precision = max(64, precision * 2)
         root = math.isqrt(radicand << (2 * precision))
+
+
+def _small_confidence_quantile(confidence: float) -> Fraction:
+    # Near zero the central normal quantile is x + x**3/6 + O(x**5),
+    # where x = confidence * sqrt(pi/2). The omitted term is below
+    # float precision here. Retain the small quantile through scaling.
+    sqrt_pi_over_two = Fraction("1.2533141373155002512078826424055226265")
+    x = Fraction(confidence) * sqrt_pi_over_two
+    return x + x**3 / 6
 
 
 def mean_interval[Number: (float, Fraction)](
@@ -225,22 +251,24 @@ def mean_interval[Number: (float, Fraction)](
         raise ValueError("Need at least two draws and a positive comparison count.")
     exact_values = [exact_fraction(value) for value in values]
     center = mean(exact_values)
-    if comparisons == 1 and 0 < confidence < 1e-5:
-        # Near zero the central normal quantile is x + x**3/6 + O(x**5),
-        # where x = confidence * sqrt(pi/2). The omitted term is below
-        # float precision here. Retain the small quantile through scaling.
-        sqrt_pi_over_two = Fraction("1.2533141373155002512078826424055226265")
-        x = Fraction(confidence) * sqrt_pi_over_two
-        z = x + x**3 / 6
+    if comparisons == 1 and 0 < confidence <= 1e-5:
+        z = _small_confidence_quantile(confidence)
     else:
         # Use the lower tail directly to avoid rounding the CDF to one.
         z = Fraction(-NormalDist().inv_cdf((1 - confidence) / (2 * comparisons)))
+        if comparisons == 1 and confidence > 1e-5:
+            # The rounded CDF can produce a slightly smaller quantile just
+            # above the central approximation's cutoff. Keep the join monotone.
+            z = max(z, _small_confidence_quantile(1e-5))
     half_squared = z**2 * variance(exact_values) / len(values)
     lower, upper = _interval_endpoints(center, half_squared)
     if z < 0:
         lower, upper = upper, lower
     if bounds:
-        lower, upper = max(bounds[0], lower), min(bounds[1], upper)
+        if not endpoint_exceeds(lower, bounds[0]):
+            lower = bounds[0]
+        if endpoint_exceeds(upper, bounds[1]):
+            upper = bounds[1]
     return [lower, upper]
 
 
@@ -279,7 +307,9 @@ def summarize(
                     str(e): sum(exact_fraction(risk) > e for risk in risks) / len(risks)
                     for e in epsilons
                 },
-                "non_rejection": adjusted[0] <= epsilon if epsilon is not None else None,
+                "non_rejection": not endpoint_exceeds(adjusted[0], epsilon)
+                if epsilon is not None
+                else None,
                 "mean_quality": float(exact_mean(r["quality"] for r in rows)),
                 "mean_cost_usd": float(exact_mean(r["cost_usd"] for r in rows)),
                 "mean_savings_vs_strong": float(exact_mean(r["savings_vs_strong"] for r in rows)),
