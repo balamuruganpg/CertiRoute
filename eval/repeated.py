@@ -225,7 +225,8 @@ def mean_interval[Number: (float, Fraction)](
         raise ValueError("Need at least two draws and a positive comparison count.")
     exact_values = [exact_fraction(value) for value in values]
     center = mean(exact_values)
-    z = NormalDist().inv_cdf(1 - (1 - confidence) / (2 * comparisons))
+    # Use the lower tail directly so a valid confidence cannot round the CDF to one.
+    z = -NormalDist().inv_cdf((1 - confidence) / (2 * comparisons))
     half_squared = Fraction(z) ** 2 * variance(exact_values) / len(values)
     lower, upper = _interval_endpoints(center, half_squared)
     if z < 0:
@@ -236,11 +237,11 @@ def mean_interval[Number: (float, Fraction)](
 
 
 def quantile(values: list[float], probability: float) -> float:
-    ordered = sorted(values)
-    position = (len(ordered) - 1) * probability
+    ordered = sorted(exact_fraction(value) for value in values)
+    position = (len(ordered) - 1) * exact_fraction(probability)
     lower = math.floor(position)
     upper = math.ceil(position)
-    return ordered[lower] + (position - lower) * (ordered[upper] - ordered[lower])
+    return float(ordered[lower] + (position - lower) * (ordered[upper] - ordered[lower]))
 
 
 def summarize(

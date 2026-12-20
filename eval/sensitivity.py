@@ -37,7 +37,13 @@ from eval.repeated import METRIC_FIELDS, ScoredRow, draw_split, mean_interval, q
 POLICIES = ("CRC", "no-CRC", "random-CRC")
 METRICS = METRIC_FIELDS
 MEAN_METRICS = tuple("mean_" + field for field in METRICS)
-AGGREGATE_MEANS = ("mean_regret", "mean_quality", "mean_cost_usd", "mean_savings_vs_strong")
+AGGREGATE_MEANS = (
+    "fraction_exceeding_epsilon",
+    "mean_regret",
+    "mean_quality",
+    "mean_cost_usd",
+    "mean_savings_vs_strong",
+)
 DRAW_COLUMNS = [
     "calibration_size",
     "policy",
@@ -184,20 +190,20 @@ def summarize_cell(
             "regret_variance": float(variance(exact_fraction(r) for r in risks)),
             "threshold_variance": variance(row["threshold"] for row in measurements),
             "regret_quantiles": {str(q): quantile(risks, q) for q in (0.05, 0.5, 0.95)},
-            "fraction_exceeding_epsilon": mean(float(r > epsilon) for r in risks),
+            "fraction_exceeding_epsilon": ExactFloat(
+                Fraction(sum(r > epsilon for r in risks), len(risks))
+            ),
             "non_rejection": adjusted[0] <= epsilon,
         },
         *MEAN_METRICS,
+        "fraction_exceeding_epsilon",
     )
 
 
 def _average_cells(cells: list[dict[str, Any]]) -> dict[str, Any]:
     cells = [restore_exact_fields(row, *AGGREGATE_MEANS) for row in cells]
     return exact_record(
-        {
-            "fraction_exceeding_epsilon": mean(row["fraction_exceeding_epsilon"] for row in cells),
-            **{field: exact_mean(row[field] for row in cells) for field in AGGREGATE_MEANS},
-        },
+        {field: exact_mean(row[field] for row in cells) for field in AGGREGATE_MEANS},
         *AGGREGATE_MEANS,
     )
 
