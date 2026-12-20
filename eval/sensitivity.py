@@ -98,7 +98,8 @@ def empirical_lambda(scores: list[float], regrets: list[float], epsilon: float) 
     while left < right:
         middle = (left + right) // 2
         start = bisect_right(ordered_scores, candidates[middle])
-        if math.fsum(ordered_regrets[start:]) / len(scores) <= epsilon:
+        # Include excluded rows as zeros and round the mean only once.
+        if mean([0.0] * start + ordered_regrets[start:]) <= epsilon:
             right = middle
         else:
             left = middle + 1
@@ -191,7 +192,7 @@ def summarize_cell(
             "threshold_variance": variance(row["threshold"] for row in measurements),
             "regret_quantiles": {str(q): quantile(risks, q) for q in (0.05, 0.5, 0.95)},
             "fraction_exceeding_epsilon": ExactFloat(
-                Fraction(sum(r > epsilon for r in risks), len(risks))
+                Fraction(sum(exact_fraction(r) > epsilon for r in risks), len(risks))
             ),
             "non_rejection": adjusted[0] <= epsilon,
         },
@@ -268,7 +269,9 @@ def aggregate(
                             min(r["mean_savings_advantage"] for r in pairs),
                             max(r["mean_savings_advantage"] for r in pairs),
                         ],
-                        "positive_pairs": sum(r["mean_savings_advantage"] > 0 for r in pairs),
+                        "positive_pairs": sum(
+                            exact_fraction(r["mean_savings_advantage"]) > 0 for r in pairs
+                        ),
                         "positive_adjusted_ci_pairs": sum(
                             r["paired_ci_bonferroni"][0] > 0 for r in pairs
                         ),

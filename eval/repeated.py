@@ -225,9 +225,17 @@ def mean_interval[Number: (float, Fraction)](
         raise ValueError("Need at least two draws and a positive comparison count.")
     exact_values = [exact_fraction(value) for value in values]
     center = mean(exact_values)
-    # Use the lower tail directly so a valid confidence cannot round the CDF to one.
-    z = -NormalDist().inv_cdf((1 - confidence) / (2 * comparisons))
-    half_squared = Fraction(z) ** 2 * variance(exact_values) / len(values)
+    if comparisons == 1 and 0 < confidence < 1e-5:
+        # Near zero the central normal quantile is x + x**3/6 + O(x**5),
+        # where x = confidence * sqrt(pi/2). The omitted term is below
+        # float precision here. Retain the small quantile through scaling.
+        sqrt_pi_over_two = Fraction("1.2533141373155002512078826424055226265")
+        x = Fraction(confidence) * sqrt_pi_over_two
+        z = x + x**3 / 6
+    else:
+        # Use the lower tail directly to avoid rounding the CDF to one.
+        z = Fraction(-NormalDist().inv_cdf((1 - confidence) / (2 * comparisons)))
+    half_squared = z**2 * variance(exact_values) / len(values)
     lower, upper = _interval_endpoints(center, half_squared)
     if z < 0:
         lower, upper = upper, lower
@@ -268,7 +276,8 @@ def summarize(
                 "regret_quantiles": {str(p): quantile(risks, p) for p in (0.05, 0.5, 0.95)},
                 "max_regret": max(risks),
                 "fraction_exceeding_epsilon": {
-                    str(e): sum(risk > e for risk in risks) / len(risks) for e in epsilons
+                    str(e): sum(exact_fraction(risk) > e for risk in risks) / len(risks)
+                    for e in epsilons
                 },
                 "non_rejection": adjusted[0] <= epsilon if epsilon is not None else None,
                 "mean_quality": float(exact_mean(r["quality"] for r in rows)),
