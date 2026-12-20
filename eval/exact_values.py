@@ -6,16 +6,8 @@ from fractions import Fraction
 from statistics import mean
 from typing import Any, Self
 
-
-class ExactFloat(float):
-    """Carry the unrounded value through intermediate metric dictionaries."""
-
-    exact: Fraction
-
-    def __new__(cls, value: Fraction | float) -> Self:
-        result = super().__new__(cls, float(value))
-        result.exact = Fraction(value)
-        return result
+from certiroute.exact_values import ExactFloat as ExactFloat
+from certiroute.exact_values import exact_fraction as exact_fraction
 
 
 class IntervalEndpoint(float):
@@ -34,11 +26,6 @@ def endpoint_exceeds(endpoint: float, target: float) -> bool:
     return endpoint > target or (
         endpoint == target and isinstance(endpoint, IntervalEndpoint) and endpoint.direction > 0
     )
-
-
-def exact_fraction(value: float | Fraction) -> Fraction:
-    """Use retained precision when available, including for values rounded to zero."""
-    return value.exact if isinstance(value, ExactFloat) else Fraction(value)
 
 
 def exact_mean(values: Iterable[float]) -> ExactFloat:

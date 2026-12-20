@@ -210,6 +210,10 @@ def _average_cells(cells: list[dict[str, Any]]) -> dict[str, Any]:
     )
 
 
+def _exact_range(values: list[float]) -> list[float]:
+    return [min(values, key=exact_fraction), max(values, key=exact_fraction)]
+
+
 def aggregate(
     cells: list[dict[str, Any]],
     comparisons: list[dict[str, Any]],
@@ -245,14 +249,10 @@ def aggregate(
                         "epsilon": epsilon,
                         "policy": policy,
                         **_average_cells(by_seed),
-                        "seed_mean_regret_range": [
-                            min(r["mean_regret"] for r in by_seed),
-                            max(r["mean_regret"] for r in by_seed),
-                        ],
-                        "seed_mean_savings_range": [
-                            min(r["mean_savings_vs_strong"] for r in by_seed),
-                            max(r["mean_savings_vs_strong"] for r in by_seed),
-                        ],
+                        "seed_mean_regret_range": _exact_range([r["mean_regret"] for r in by_seed]),
+                        "seed_mean_savings_range": _exact_range(
+                            [r["mean_savings_vs_strong"] for r in by_seed]
+                        ),
                         "non_rejections": sum(r["non_rejection"] for r in selected),
                         "cell_count": len(selected),
                         "by_training_seed": by_seed,
@@ -269,10 +269,9 @@ def aggregate(
                         "mean_savings_advantage": exact_mean(
                             r["mean_savings_advantage"] for r in pairs
                         ),
-                        "seed_pair_range": [
-                            min(r["mean_savings_advantage"] for r in pairs),
-                            max(r["mean_savings_advantage"] for r in pairs),
-                        ],
+                        "seed_pair_range": _exact_range(
+                            [r["mean_savings_advantage"] for r in pairs]
+                        ),
                         "positive_pairs": sum(
                             exact_fraction(r["mean_savings_advantage"]) > 0 for r in pairs
                         ),

@@ -236,6 +236,30 @@ def _small_confidence_quantile(confidence: float) -> Fraction:
     return x + x**3 / 6
 
 
+def _normal_quantile(tail: float) -> Fraction:
+    """Evaluate the normal quantile monotonically in the lower-tail probability."""
+    if not 0 < tail < 0.5:
+        return Fraction(-NormalDist().inv_cdf(tail))
+
+    # NormalDist's rational approximation can reverse adjacent float inputs
+    # through roundoff. Evaluate it on a dyadic grid of probabilities with
+    # 28 mantissa bits, where adjacent quantiles are well separated relative
+    # to its rounding error, then interpolate between those fixed samples.
+    # The grid is fine enough that interpolation error is at float precision
+    # and scales with the lower tail even at very high confidence.
+    mantissa, exponent = math.frexp(tail)
+    grid_bits = 28
+    position = math.ldexp(mantissa, grid_bits)
+    index = math.floor(position)
+    low_tail = math.ldexp(float(index), exponent - grid_bits)
+    low_quantile = -NormalDist().inv_cdf(low_tail)
+    if position == index:
+        return Fraction(low_quantile)
+    high_tail = math.ldexp(float(index + 1), exponent - grid_bits)
+    high_quantile = -NormalDist().inv_cdf(high_tail)
+    return Fraction(low_quantile + (position - index) * (high_quantile - low_quantile))
+
+
 def mean_interval[Number: (float, Fraction)](
     values: list[Number],
     confidence: float = 0.95,
@@ -255,7 +279,7 @@ def mean_interval[Number: (float, Fraction)](
         z = _small_confidence_quantile(confidence)
     else:
         # Use the lower tail directly to avoid rounding the CDF to one.
-        z = Fraction(-NormalDist().inv_cdf((1 - confidence) / (2 * comparisons)))
+        z = _normal_quantile((1 - confidence) / (2 * comparisons))
         if comparisons == 1 and confidence > 1e-5:
             # The rounded CDF can produce a slightly smaller quantile just
             # above the central approximation's cutoff. Keep the join monotone.
@@ -293,28 +317,32 @@ def summarize(
         risks = [r["regret"] for r in rows]
         adjusted = mean_interval(risks, study.confidence, len(epsilons), (0, 1))
         summaries.append(
-            {
-                "policy": policy,
-                "epsilon": epsilon,
-                "probability": probability,
-                "repeats": len(rows),
-                "mean_regret": float(exact_mean(risks)),
-                "regret_ci": mean_interval(risks, study.confidence, bounds=(0, 1)),
-                "regret_ci_bonferroni": adjusted,
-                "regret_quantiles": {str(p): quantile(risks, p) for p in (0.05, 0.5, 0.95)},
-                "max_regret": max(risks),
-                "fraction_exceeding_epsilon": {
-                    str(e): sum(exact_fraction(risk) > e for risk in risks) / len(risks)
-                    for e in epsilons
-                },
-                "non_rejection": not endpoint_exceeds(adjusted[0], epsilon)
-                if epsilon is not None
-                else None,
-                "mean_quality": float(exact_mean(r["quality"] for r in rows)),
-                "mean_cost_usd": float(exact_mean(r["cost_usd"] for r in rows)),
-                "mean_savings_vs_strong": float(exact_mean(r["savings_vs_strong"] for r in rows)),
-                "mean_strong_fraction": float(exact_mean(r["strong_fraction"] for r in rows)),
-            }
+            exact_record(
+                {
+                    "policy": policy,
+                    "epsilon": epsilon,
+                    "probability": probability,
+                    "repeats": len(rows),
+                    "mean_regret": float(exact_mean(risks)),
+                    "regret_ci": mean_interval(risks, study.confidence, bounds=(0, 1)),
+                    "regret_ci_bonferroni": adjusted,
+                    "regret_quantiles": {str(p): quantile(risks, p) for p in (0.05, 0.5, 0.95)},
+                    "max_regret": max(risks),
+                    "fraction_exceeding_epsilon": {
+                        str(e): sum(exact_fraction(risk) > e for risk in risks) / len(risks)
+                        for e in epsilons
+                    },
+                    "non_rejection": not endpoint_exceeds(adjusted[0], epsilon)
+                    if epsilon is not None
+                    else None,
+                    "mean_quality": float(exact_mean(r["quality"] for r in rows)),
+                    "mean_cost_usd": float(exact_mean(r["cost_usd"] for r in rows)),
+                    "mean_savings_vs_strong": float(
+                        exact_mean(r["savings_vs_strong"] for r in rows)
+                    ),
+                    "mean_strong_fraction": float(exact_mean(r["strong_fraction"] for r in rows)),
+                }
+            )
         )
     comparisons = []
     for epsilon in epsilons:
@@ -325,11 +353,16 @@ def summarize(
             for a, b in zip(learned, baseline, strict=True)
         ]
         comparisons.append(
-            {
-                "epsilon": epsilon,
-                "mean_savings_advantage": float(mean(differences)),
-                "paired_ci_bonferroni": mean_interval(differences, study.confidence, len(epsilons)),
-            }
+            exact_record(
+                {
+                    "epsilon": epsilon,
+                    "mean_savings_advantage": ExactFloat(mean(differences)),
+                    "paired_ci_bonferroni": mean_interval(
+                        differences, study.confidence, len(epsilons)
+                    ),
+                },
+                "mean_savings_advantage",
+            )
         )
     return summaries, comparisons
 
