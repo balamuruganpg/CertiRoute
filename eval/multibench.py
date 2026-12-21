@@ -21,7 +21,13 @@ from certiroute.router.policy import certification, route
 from certiroute.router.predictor import LearnedPredictor, save_weights
 from certiroute.router.scope import with_generation_defaults
 from eval.benchmarks import BenchmarkRow, portfolio_metrics, read_benchmark
-from eval.exact_values import ExactFloat, endpoint_exceeds, exact_fraction, exact_record
+from eval.exact_values import (
+    ExactFloat,
+    endpoint_exceeds,
+    exact_fraction,
+    exact_record,
+    scaled_float,
+)
 from eval.fit_router import fit_router
 from eval.fixtures import TokenPrice
 from eval.offline import code_provenance, write_json
@@ -303,7 +309,7 @@ def run(data: Path, out: Path, repeats: int = 1000, seed: int = 42) -> dict[str,
                 continue
             lines.append(
                 f"| {task['task']} | {p['policy']} | {p['mean_quality']:.2%} | "
-                f"{p['mean_regret']:.3%} | {1000 * p['mean_cost_usd']:.3f} | "
+                f"{p['mean_regret']:.3%} | {scaled_float(p['mean_cost_usd'], 1000):.3f} | "
                 f"{p['mean_savings_vs_strong']:.2%} |"
             )
     lines += [

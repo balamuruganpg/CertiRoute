@@ -336,13 +336,14 @@ def summarize(
                     if epsilon is not None
                     else None,
                     "mean_quality": float(exact_mean(r["quality"] for r in rows)),
-                    "mean_cost_usd": float(exact_mean(r["cost_usd"] for r in rows)),
+                    "mean_cost_usd": exact_mean(r["cost_usd"] for r in rows),
                     "mean_savings_vs_strong": float(
                         exact_mean(r["savings_vs_strong"] for r in rows)
                     ),
                     "mean_strong_fraction": float(exact_mean(r["strong_fraction"] for r in rows)),
                 },
                 "max_regret",
+                "mean_cost_usd",
             )
         )
     comparisons = []

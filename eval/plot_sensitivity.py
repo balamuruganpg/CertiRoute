@@ -112,7 +112,9 @@ def render(input_path: Path, out: Path) -> None:
         rows, 2, figsize=(12, 3.5 * rows + 1), layout="constrained", squeeze=False
     )
     cheap = [r for r in result["baselines"] if r["policy"] == "cheap-only"]
-    cheap_risk = mean(r["mean_regret"] for r in cheap)
+    cheap_risk = float(
+        mean(exact_fraction(restore_exact_fields(r, "mean_regret")["mean_regret"]) for r in cheap)
+    )
     cheap_cost = float(1 - mean(_exact_savings(r) for r in cheap))
     for ax, size in zip(axes.flat, sizes, strict=False):
         ax.plot(

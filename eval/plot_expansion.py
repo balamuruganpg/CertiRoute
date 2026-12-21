@@ -3,9 +3,17 @@
 import argparse
 import hashlib
 import json
+import sys
+from importlib.util import find_spec
 from pathlib import Path
 
 import matplotlib  # type: ignore[import-not-found]
+
+# A standalone plotting environment may have only the optional plot dependencies.
+if find_spec("certiroute") is None:
+    sys.path.append(str(Path(__file__).resolve().parents[1] / "src"))
+
+from eval.exact_values import restore_exact_fields, scaled_float  # noqa: E402
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # type: ignore[import-not-found]  # noqa: E402
@@ -32,7 +40,7 @@ def render(source: Path, out: Path) -> None:
         ):
             axis.bar(
                 x,
-                [p[field] * scale for p in selected],
+                [scaled_float(restore_exact_fields(p, field)[field], scale) for p in selected],
                 width=0.23,
                 color=colors[index],
                 label=policy,

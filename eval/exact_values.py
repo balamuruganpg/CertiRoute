@@ -3,6 +3,7 @@
 from collections.abc import Iterable
 from decimal import Decimal
 from fractions import Fraction
+from math import inf
 from statistics import mean
 from typing import Any, Self
 
@@ -31,6 +32,18 @@ def endpoint_exceeds(endpoint: float, target: float) -> bool:
 def exact_mean(values: Iterable[float]) -> ExactFloat:
     """Retain the rational mean for further aggregation."""
     return ExactFloat(mean(exact_fraction(value) for value in values))
+
+
+def scaled_float(value: float, scale: int) -> float:
+    """Convert display units with a single rounding of any retained exact value."""
+    if not isinstance(value, ExactFloat):
+        return value * scale
+    scaled = exact_fraction(value) * scale
+    try:
+        return float(scaled)
+    except OverflowError:
+        # Match float multiplication's signed infinity for an overflowing result.
+        return -inf if scaled < 0 else inf
 
 
 def _exact_sidecar(value: object) -> str | None:

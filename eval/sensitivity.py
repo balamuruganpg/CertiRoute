@@ -28,6 +28,7 @@ from eval.exact_values import (
     exact_mean,
     exact_record,
     restore_exact_fields,
+    scaled_float,
 )
 from eval.fit_router import fit_router
 from eval.fixtures import read_fixture, read_pricing
@@ -600,10 +601,12 @@ def render_report(result: dict[str, Any]) -> str:
         "|---:|---:|---:|---|---:|---:|",
     ]
     for row in result["advantages"]:
-        low, high = row["seed_pair_range"]
+        row = restore_exact_fields(row, "mean_savings_advantage", "seed_pair_range")
+        advantage = scaled_float(row["mean_savings_advantage"], 100)
+        low, high = (scaled_float(value, 100) for value in row["seed_pair_range"])
         lines.append(
             f"| {row['calibration_size']} | {row['epsilon']} | "
-            f"{100 * row['mean_savings_advantage']:.3f} | [{100 * low:.3f}, {100 * high:.3f}] | "
+            f"{advantage:.3f} | [{low:.3f}, {high:.3f}] | "
             f"{row['positive_pairs']}/{row['pair_count']} | "
             f"{row['positive_adjusted_ci_pairs']}/{row['pair_count']} |"
         )
