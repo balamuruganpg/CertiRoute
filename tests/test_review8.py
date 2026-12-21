@@ -2117,9 +2117,7 @@ def test_huge_whole_token_count_is_priced_and_ticks_still_win(tmp_path):
     response = _completion(plain)
     spec = {"tier": "cheap", "model": "cheap-v1", **CHEAP_PRICES}
     budget = Budget(halt_path, 1)
-    meter = MeteredTransport(
-        httpx.MockTransport(lambda _: response), budget, {"cheap.test": spec}
-    )
+    meter = MeteredTransport(httpx.MockTransport(lambda _: response), budget, {"cheap.test": spec})
 
     async def run():
         async with httpx.AsyncClient(transport=meter) as client:

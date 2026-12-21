@@ -172,9 +172,7 @@ def test_usable_cache_overflow_still_halts(tmp_path: Path, status: int, cached: 
     budget, meter = _post(path, response, OVERFLOW_PRICES)
     attempt = meter.calls[0]
     basis = (
-        "actual_usage_times_recorded_cache_prices"
-        if cached == 10
-        else "uncached_input_upper_bound"
+        "actual_usage_times_recorded_cache_prices" if cached == 10 else "uncached_input_upper_bound"
     )
     _assert_float_max_halt(path, budget, attempt, basis=basis)
     usage = attempt["usage"]
@@ -255,9 +253,7 @@ def test_provider_cost_past_the_float_range_is_a_charge() -> None:
 
 @pytest.mark.parametrize("status", [200, 429])
 @pytest.mark.parametrize("typed", [True, False], ids=["json", "untyped"])
-def test_openrouter_cost_past_float_range_halts(
-    tmp_path: Path, status: int, typed: bool
-) -> None:
+def test_openrouter_cost_past_float_range_halts(tmp_path: Path, status: int, typed: bool) -> None:
     path = tmp_path / "budget.jsonl"
     usage = {"prompt_tokens": 1, "completion_tokens": 1, "cost": 10**309}
     response = _usage_response(status, usage, typed=typed)
@@ -314,9 +310,7 @@ def test_openrouter_finite_10_308_cost_still_overrides_and_halts(tmp_path: Path)
 
 def test_openrouter_small_reported_cost_stays_exact_and_open(tmp_path: Path) -> None:
     path = tmp_path / "budget.jsonl"
-    response = _usage_response(
-        200, {"prompt_tokens": 1, "completion_tokens": 1, "cost": 0.000003}
-    )
+    response = _usage_response(200, {"prompt_tokens": 1, "completion_tokens": 1, "cost": 0.000003})
     budget, meter = _post(
         path, response, UNIT_PRICES, host="openrouter.ai", model="openrouter/auto", limit=1
     )
@@ -346,9 +340,7 @@ def test_negative_openrouter_cost_past_float_range_keeps_the_token_price(tmp_pat
 
 def test_non_openrouter_huge_cost_keeps_the_token_price(tmp_path: Path) -> None:
     path = tmp_path / "budget.jsonl"
-    response = _usage_response(
-        200, {"prompt_tokens": 1, "completion_tokens": 1, "cost": 10**309}
-    )
+    response = _usage_response(200, {"prompt_tokens": 1, "completion_tokens": 1, "cost": 10**309})
     budget, meter = _post(path, response, UNIT_PRICES, limit=1)
     attempt = meter.calls[0]
     assert attempt["cost_usd"] == 2e-6
@@ -365,9 +357,7 @@ def _settled_journal(reserve: str) -> bytes:
 
 
 @pytest.mark.parametrize("token", ["1e-324", "1e-400"])
-def test_positive_underflow_reserve_keeps_the_later_settlement(
-    tmp_path: Path, token: str
-) -> None:
+def test_positive_underflow_reserve_keeps_the_later_settlement(tmp_path: Path, token: str) -> None:
     path = tmp_path / "budget.jsonl"
     raw = _settled_journal(token)
     path.write_bytes(raw)
@@ -387,8 +377,7 @@ def test_positive_underflow_reserve_keeps_the_later_settlement(
 def test_replay_detects_overage_when_both_amounts_underflow(tmp_path: Path) -> None:
     path = tmp_path / "budget.jsonl"
     path.write_text(
-        '{"event":"reserve","id":"a","usd":1e-400}\n'
-        '{"event":"settle","id":"a","usd":2e-400}\n'
+        '{"event":"reserve","id":"a","usd":1e-400}\n{"event":"settle","id":"a","usd":2e-400}\n'
     )
     budget = Budget(path, 2.5)
     assert budget.entries == {"a": 0.0}
@@ -399,9 +388,7 @@ def test_replay_detects_overage_when_both_amounts_underflow(tmp_path: Path) -> N
 
 
 @pytest.mark.parametrize("token", ["5e-324", "1e-323", "1e-320"])
-def test_smallest_positive_float_reserve_still_replays_halted(
-    tmp_path: Path, token: str
-) -> None:
+def test_smallest_positive_float_reserve_still_replays_halted(tmp_path: Path, token: str) -> None:
     path = tmp_path / "budget.jsonl"
     raw = _settled_journal(token)
     path.write_bytes(raw)

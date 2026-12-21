@@ -103,12 +103,14 @@ def run(source: Path, out: Path, repeats: int = 1000) -> dict[str, Any]:
         for arm in ARMS:
             risks = [d[arm]["regret"] for d in draws]
             ci = mean_interval(risks, comparisons=6, bounds=(0, 1))
-            summary[arm] = {
-                "mean_regret": float(exact_mean(risks)),
-                "regret_ci_family6": ci,
-                "non_rejection": not endpoint_exceeds(ci[0], 0.05),
-                "mean_savings": float(exact_mean(d[arm]["savings_vs_strong"] for d in draws)),
-            }
+            summary[arm] = exact_record(
+                {
+                    "mean_regret": float(exact_mean(risks)),
+                    "regret_ci_family6": ci,
+                    "non_rejection": not endpoint_exceeds(ci[0], 0.05),
+                    "mean_savings": float(exact_mean(d[arm]["savings_vs_strong"] for d in draws)),
+                }
+            )
         results.append(summary)
         with (out / (source_domain + "-to-" + target_domain + ".jsonl")).open("x") as f:
             for draw in draws:

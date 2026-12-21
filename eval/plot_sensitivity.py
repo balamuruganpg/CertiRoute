@@ -5,11 +5,20 @@ import hashlib
 import importlib.metadata
 import json
 import platform
+import sys
+from fractions import Fraction
+from importlib.util import find_spec
 from pathlib import Path
 from statistics import mean
 from typing import Any, cast
 
 import matplotlib  # type: ignore[import-not-found]
+
+# A standalone plotting environment may have only the optional plot dependencies.
+if find_spec("certiroute") is None:
+    sys.path.append(str(Path(__file__).resolve().parents[1] / "src"))
+
+from eval.exact_values import exact_fraction, restore_exact_fields  # noqa: E402
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # type: ignore[import-not-found]  # noqa: E402
@@ -21,6 +30,11 @@ LABELS = {
     "no-CRC": "Learned, no correction",
     "random-CRC": "Random rankings + CRC",
 }
+
+
+def _exact_savings(record: dict[str, Any]) -> Fraction:
+    field = "mean_savings_vs_strong"
+    return exact_fraction(restore_exact_fields(record, field)[field])
 
 
 def render(input_path: Path, out: Path) -> None:
@@ -99,16 +113,17 @@ def render(input_path: Path, out: Path) -> None:
     )
     cheap = [r for r in result["baselines"] if r["policy"] == "cheap-only"]
     cheap_risk = mean(r["mean_regret"] for r in cheap)
-    cheap_cost = 1 - mean(r["mean_savings_vs_strong"] for r in cheap)
+    cheap_cost = float(1 - mean(_exact_savings(r) for r in cheap))
     for ax, size in zip(axes.flat, sizes, strict=False):
         ax.plot(
             [0, cheap_risk], [1, cheap_cost], "--", color="#aaaaaa", label="Random-mix reference"
         )
         for policy, color in COLORS.items():
             selected = [summaries[(size, epsilon, policy)] for epsilon in epsilons]
+            normalized_costs = [float(1 - _exact_savings(r)) for r in selected]
             ax.plot(
                 [r["mean_regret"] for r in selected],
-                [1 - r["mean_savings_vs_strong"] for r in selected],
+                normalized_costs,
                 "o-",
                 color=color,
                 linewidth=2,
@@ -119,7 +134,7 @@ def render(input_path: Path, out: Path) -> None:
                 for index, row in enumerate(selected):
                     ax.annotate(
                         f"ε={row['epsilon']:g}",
-                        (row["mean_regret"], 1 - row["mean_savings_vs_strong"]),
+                        (row["mean_regret"], normalized_costs[index]),
                         xytext=(5, 9 if index % 2 == 0 else -15),
                         textcoords="offset points",
                         fontsize=8,
@@ -149,13 +164,13 @@ def render(input_path: Path, out: Path) -> None:
             for size in sizes:
                 savings = [
                     next(
-                        s["mean_savings_vs_strong"]
+                        _exact_savings(s)
                         for s in summaries[(size, epsilon, policy)]["by_training_seed"]
                         if s["training_seed"] == seed
                     )
                     for policy in ("CRC", "random-CRC")
                 ]
-                row.append(100 * (savings[0] - savings[1]))
+                row.append(float(100 * (savings[0] - savings[1])))
             matrix.append(row)
         values[epsilon] = np.asarray(matrix)
     maximum = max(0.1, max(float(np.abs(v).max()) for v in values.values()))
