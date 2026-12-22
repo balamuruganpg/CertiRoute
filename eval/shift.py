@@ -17,7 +17,14 @@ from certiroute.config import ConfigModel, load_config
 from certiroute.provenance import content_hash
 from certiroute.router.features import extract_features
 from certiroute.router.predictor import LearnedPredictor, save_weights
-from eval.exact_values import endpoint_exceeds, exact_fraction, exact_mean, exact_record
+from eval.exact_values import (
+    endpoint_exceeds,
+    exact_fraction,
+    exact_mean,
+    exact_record,
+    format_percent,
+    restore_exact_fields,
+)
 from eval.fit_router import fit_router
 from eval.fixtures import read_fixture, read_pricing
 from eval.manifest import read_manifest
@@ -103,6 +110,47 @@ def evaluate_transfer(
                 }
             )
     return results
+
+
+def arm_summary(
+    observations: list[dict[str, Any]],
+    *,
+    direction: str,
+    arm: str,
+    epsilon: float,
+    confidence: float,
+    family: int,
+) -> dict[str, Any]:
+    """Aggregate one shift arm and keep exact savings for display scaling."""
+    risks = [r["regret"] for r in observations]
+    mean_regret_value = exact_mean(risks)
+    interval = mean_interval(risks, confidence, family, (0, 1))
+    means = {
+        "mean_" + field: (
+            exact_mean(r[field] for r in observations)
+            if field == "savings_vs_strong"
+            else float(exact_mean(r[field] for r in observations))
+        )
+        for field in METRIC_FIELDS
+        if field != "regret"
+    }
+    return exact_record(
+        {
+            "direction": direction,
+            "arm": arm,
+            "epsilon": epsilon,
+            "mean_regret": float(mean_regret_value),
+            "regret_ci_bonferroni": interval,
+            "mean_within_target": exact_fraction(mean_regret_value) <= epsilon,
+            "non_rejection": not endpoint_exceeds(interval[0], epsilon),
+            "fraction_exceeding_epsilon": sum(exact_fraction(r) > epsilon for r in risks)
+            / len(risks),
+            "regret_quantiles": {str(p): quantile(risks, p) for p in (0.05, 0.5, 0.95)},
+            **means,
+            "mean_threshold": mean(r["threshold"] for r in observations),
+        },
+        "mean_savings_vs_strong",
+    )
 
 
 def run(
@@ -210,29 +258,14 @@ def run(
     family = len(groups)
     summaries = []
     for (direction, arm_name, epsilon), observations in groups.items():
-        risks = [r["regret"] for r in observations]
-        mean_regret = exact_mean(risks)
-        interval = mean_interval(risks, study.confidence, family, (0, 1))
         summaries.append(
-            exact_record(
-                {
-                    "direction": direction,
-                    "arm": arm_name,
-                    "epsilon": epsilon,
-                    "mean_regret": float(mean_regret),
-                    "regret_ci_bonferroni": interval,
-                    "mean_within_target": exact_fraction(mean_regret) <= epsilon,
-                    "non_rejection": not endpoint_exceeds(interval[0], epsilon),
-                    "fraction_exceeding_epsilon": sum(exact_fraction(r) > epsilon for r in risks)
-                    / len(risks),
-                    "regret_quantiles": {str(p): quantile(risks, p) for p in (0.05, 0.5, 0.95)},
-                    **{
-                        "mean_" + field: float(exact_mean(r[field] for r in observations))
-                        for field in METRIC_FIELDS
-                        if field != "regret"
-                    },
-                    "mean_threshold": mean(r["threshold"] for r in observations),
-                }
+            arm_summary(
+                observations,
+                direction=direction,
+                arm=arm_name,
+                epsilon=epsilon,
+                confidence=study.confidence,
+                family=family,
             )
         )
     result = {
@@ -320,14 +353,16 @@ def render_report(result: dict[str, Any]) -> str:
         "Rejected? | Splits > target | Estimated savings |",
         "|---|---|---:|---:|---|---|---|---:|---:|",
     ]
-    for row in result["summaries"]:
+    for raw in result["summaries"]:
+        row = restore_exact_fields(raw, "mean_savings_vs_strong")
         low, high = row["regret_ci_bonferroni"]
         lines.append(
             f"| {row['direction']} | {row['arm']} | {row['epsilon']:g} | "
             f"{row['mean_regret']:.5f} | [{low:.5f}, {high:.5f}] | "
             f"{'yes' if row['mean_within_target'] else 'no'} | "
             f"{'no' if row['non_rejection'] else 'yes'} | "
-            f"{row['fraction_exceeding_epsilon']:.1%} | {row['mean_savings_vs_strong']:.2%} |"
+            f"{row['fraction_exceeding_epsilon']:.1%} | "
+            f"{format_percent(row['mean_savings_vs_strong'])} |"
         )
     lines += [
         "",

@@ -2,6 +2,7 @@
 
 import sys
 from datetime import UTC, datetime, timedelta
+from fractions import Fraction
 from pathlib import Path
 from typing import Literal, Self
 
@@ -80,7 +81,12 @@ class CalibrationArtifact(ConfigModel):
             epsilon = float(key)
             if not 0 < epsilon <= 1 or key != str(epsilon) or not 0 <= threshold <= 1:
                 raise ValueError("Invalid epsilon key or threshold.")
-            if epsilon < 1 / (self.n + 1) and threshold != 1:
+            # float(B/(n+1)) can equal epsilon while the exact empty-selection
+            # term still exceeds it. A selective threshold is then impossible.
+            if threshold != 1 and (
+                epsilon < 1 / (self.n + 1)
+                or Fraction(epsilon) * (self.n + 1) - Fraction(self.B) < 0
+            ):
                 raise ValueError("Too few calibration points for a nontrivial threshold.")
             grid.append((epsilon, threshold))
         ordered = sorted(grid)

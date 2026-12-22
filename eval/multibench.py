@@ -26,6 +26,7 @@ from eval.exact_values import (
     endpoint_exceeds,
     exact_fraction,
     exact_record,
+    format_percent,
     scaled_float,
 )
 from eval.fit_router import fit_router
@@ -310,7 +311,7 @@ def run(data: Path, out: Path, repeats: int = 1000, seed: int = 42) -> dict[str,
             lines.append(
                 f"| {task['task']} | {p['policy']} | {p['mean_quality']:.2%} | "
                 f"{p['mean_regret']:.3%} | {scaled_float(p['mean_cost_usd'], 1000):.3f} | "
-                f"{p['mean_savings_vs_strong']:.2%} |"
+                f"{format_percent(p['mean_savings_vs_strong'])} |"
             )
     lines += [
         "",

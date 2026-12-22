@@ -46,6 +46,11 @@ def scaled_float(value: float, scale: int) -> float:
         return -inf if scaled < 0 else inf
 
 
+def format_percent(value: float, places: int = 2) -> str:
+    """Percent text from one rounding of any retained rational times 100."""
+    return f"{scaled_float(value, 100):.{places}f}%"
+
+
 def _exact_sidecar(value: object) -> str | None:
     if isinstance(value, ExactFloat) and value.exact != Fraction(value):
         try:

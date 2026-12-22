@@ -27,6 +27,7 @@ from eval.exact_values import (
     exact_fraction,
     exact_mean,
     exact_record,
+    format_percent,
     restore_exact_fields,
     scaled_float,
 )
@@ -581,12 +582,14 @@ def render_report(result: dict[str, Any]) -> str:
         "Estimated savings | Splits > epsilon |",
         "|---:|---:|---|---:|---|---:|---:|",
     ]
-    for row in result["summaries"]:
+    for raw in result["summaries"]:
+        row = restore_exact_fields(raw, "mean_savings_vs_strong")
         low, high = row["seed_mean_regret_range"]
         lines.append(
             f"| {row['calibration_size']} | {row['epsilon']} | {row['policy']} | "
             f"{row['mean_regret']:.5f} | [{low:.5f}, {high:.5f}] | "
-            f"{row['mean_savings_vs_strong']:.2%} | {row['fraction_exceeding_epsilon']:.1%} |"
+            f"{format_percent(row['mean_savings_vs_strong'])} | "
+            f"{row['fraction_exceeding_epsilon']:.1%} |"
         )
     lines += [
         "",

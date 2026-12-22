@@ -31,7 +31,9 @@ from eval.exact_values import (
     exact_fraction,
     exact_mean,
     exact_record,
+    format_percent,
     restore_exact_fields,
+    scaled_float,
 )
 from eval.fit_router import fit_router
 from eval.fixtures import read_fixture, read_pricing
@@ -337,13 +339,12 @@ def summarize(
                     else None,
                     "mean_quality": float(exact_mean(r["quality"] for r in rows)),
                     "mean_cost_usd": exact_mean(r["cost_usd"] for r in rows),
-                    "mean_savings_vs_strong": float(
-                        exact_mean(r["savings_vs_strong"] for r in rows)
-                    ),
+                    "mean_savings_vs_strong": exact_mean(r["savings_vs_strong"] for r in rows),
                     "mean_strong_fraction": float(exact_mean(r["strong_fraction"] for r in rows)),
                 },
                 "max_regret",
                 "mean_cost_usd",
+                "mean_savings_vs_strong",
             )
         )
     comparisons = []
@@ -594,7 +595,8 @@ def render_report(result: dict[str, Any]) -> str:
         "Savings | Strong fraction | Non-rejection |",
         "|---|---:|---:|---|---:|---:|---:|---:|---|",
     ]
-    for row in result["summaries"]:
+    for raw in result["summaries"]:
+        row = restore_exact_fields(raw, "mean_savings_vs_strong")
         if row["epsilon"] is None:
             continue
         low, high = row["regret_ci_bonferroni"]
@@ -602,7 +604,7 @@ def render_report(result: dict[str, Any]) -> str:
             f"| {row['policy']} | {row['epsilon']} | {row['mean_regret']:.5f} | "
             f"[{low:.5f}, {high:.5f}] | "
             f"{row['fraction_exceeding_epsilon'][str(row['epsilon'])]:.1%} | "
-            f"{row['mean_quality']:.2%} | {row['mean_savings_vs_strong']:.2%} | "
+            f"{row['mean_quality']:.2%} | {format_percent(row['mean_savings_vs_strong'])} | "
             f"{row['mean_strong_fraction']:.2%} | {row['non_rejection']} |"
         )
     lines += [
@@ -616,14 +618,15 @@ def render_report(result: dict[str, Any]) -> str:
         "| Policy | Cheap probability | Mean regret | Accuracy | Savings |",
         "|---|---:|---:|---:|---:|",
     ]
-    for row in result["summaries"]:
+    for raw in result["summaries"]:
+        row = restore_exact_fields(raw, "mean_savings_vs_strong")
         if row["epsilon"] is not None:
             continue
         probability = row["probability"] if row["probability"] is not None else "—"
         lines.append(
             f"| {row['policy']} | {probability} | "
             f"{row['mean_regret']:.5f} | "
-            f"{row['mean_quality']:.2%} | {row['mean_savings_vs_strong']:.2%} |"
+            f"{row['mean_quality']:.2%} | {format_percent(row['mean_savings_vs_strong'])} |"
         )
     lines += [
         "",
@@ -636,12 +639,19 @@ def render_report(result: dict[str, Any]) -> str:
         "| Epsilon | Savings advantage (percentage points) | Adjusted paired CI (pp) |",
         "|---|---:|---|",
     ]
-    for row in result["paired_comparisons"]:
+    for raw in result["paired_comparisons"]:
+        row = restore_exact_fields(raw, "mean_savings_advantage", "paired_ci_bonferroni")
+        advantage = row["mean_savings_advantage"]
+        point = scaled_float(advantage, 100)
         low, high = row["paired_ci_bonferroni"]
-        lines.append(
-            f"| {row['epsilon']} | {100 * row['mean_savings_advantage']:.3f} | "
-            f"[{100 * low:.3f}, {100 * high:.3f}] |"
-        )
+        # A zero-width interval is the mean. Scale that retained rational once
+        # so the endpoints match the point instead of the float view.
+        if low == high == advantage and isinstance(advantage, ExactFloat):
+            low_text = high_text = f"{point:.3f}"
+        else:
+            low_text = f"{scaled_float(low, 100):.3f}"
+            high_text = f"{scaled_float(high, 100):.3f}"
+        lines.append(f"| {row['epsilon']} | {point:.3f} | [{low_text}, {high_text}] |")
     lines += [
         "",
         "## Provenance and interpretation",

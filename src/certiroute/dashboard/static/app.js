@@ -1,6 +1,20 @@
 "use strict";
 const byId = id => document.getElementById(id);
-const percent = (n, digits = 2) => `${(100 * n).toFixed(digits)}%`;
+const percent = (n, digits = 2, exact = null) => {
+  if (typeof exact === "string") {
+    const parts = /^(-?\d+)\/(\d+)$/.exec(exact);
+    if (parts) {
+      const numerator = Number(parts[1]);
+      const denominator = Number(parts[2]);
+      const scaled = numerator * 100;
+      if (Number.isSafeInteger(numerator) && Number.isSafeInteger(denominator)
+          && Number.isSafeInteger(scaled) && denominator !== 0) {
+        return `${(scaled / denominator).toFixed(digits)}%`;
+      }
+    }
+  }
+  return `${(100 * n).toFixed(digits)}%`;
+};
 const money = n => `$${n.toFixed(2)}`;
 let data;
 function text(id, value) { byId(id).textContent = value; }
@@ -25,7 +39,7 @@ function render() {
   if (!point) throw new Error("Selected operating point is unavailable.");
   const cheap = data.baselines.find(r => r.policy === "cheap-only");
   const strong = data.baselines.find(r => r.policy === "strong-only");
-  text("hero-savings", percent(point.savings));
+  text("hero-savings", percent(point.savings, 2, point.savings_exact));
   byId("cards").replaceChildren(
     card(cheap, "Cheap-only", data.provenance.models.cheap.split("/").pop(), "LOWEST COST", false, strong.cost_per_1000),
     card(strong, "Strong-only", data.provenance.models.strong, "REFERENCE", false, strong.cost_per_1000),

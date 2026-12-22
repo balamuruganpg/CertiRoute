@@ -5,13 +5,21 @@ import hashlib
 import json
 from pathlib import Path
 
-import matplotlib  # type: ignore[import-not-found]
+from eval.exact_values import ExactFloat, exact_fraction, restore_exact_fields, scaled_float
 
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt  # type: ignore[import-not-found]  # noqa: E402
+
+def recorded_savings_percent(cert_cost: float, strong_cost: float) -> float:
+    """One rounding of retained cost rationals into savings percentage points."""
+    ratio = 1 - exact_fraction(cert_cost) / exact_fraction(strong_cost)
+    return scaled_float(ExactFloat(ratio), 100)
 
 
 def render(root: Path, out: Path) -> None:
+    import matplotlib  # type: ignore[import-not-found]
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt  # type: ignore[import-not-found]
+
     sources = {
         name: root / folder / "results.json"
         for name, folder in (
@@ -38,8 +46,13 @@ def render(root: Path, out: Path) -> None:
     )
     policies = ["cheap-only", "strong-only", "CertiRoute"]
     colors = ["#94a3b8", "#334e70", "#007e80"]
-    live = data["live"]["summaries"]
-    saving = 100 * (1 - live["CertiRoute"]["cost_usd"] / live["strong-only"]["cost_usd"])
+    live = {
+        name: restore_exact_fields(row, "cost_usd")
+        for name, row in data["live"]["summaries"].items()
+    }
+    saving = recorded_savings_percent(
+        live["CertiRoute"]["cost_usd"], live["strong-only"]["cost_usd"]
+    )
     fig, axes = plt.subplots(1, 3, figsize=(15, 4.2))
     fig.subplots_adjust(left=0.08, right=0.96, top=0.72, bottom=0.2, wspace=0.6)
     for ax, field, scale, title, limit in zip(

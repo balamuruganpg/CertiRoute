@@ -3,9 +3,41 @@
 import hashlib
 import json
 import math
+from fractions import Fraction
 from pathlib import Path
 from statistics import mean
 from typing import Any
+
+from eval.exact_values import (
+    ExactFloat,
+    exact_fraction,
+    exact_mean,
+    restore_exact_fields,
+    scaled_float,
+)
+
+_MEAN_FIELDS = (
+    "mean_quality",
+    "mean_regret",
+    "mean_cost_usd",
+    "mean_savings_vs_strong",
+)
+
+
+def _retained(value: object) -> bool:
+    return isinstance(value, ExactFloat) and value.exact != Fraction(value)
+
+
+def _average(values: list[float]) -> float:
+    if any(_retained(value) for value in values):
+        return exact_mean(values)
+    return mean(float(value) for value in values)
+
+
+def _cost_per_1000(cost: float, n_test: int) -> float:
+    if isinstance(cost, ExactFloat) and cost.exact != Fraction(cost):
+        return scaled_float(ExactFloat(exact_fraction(cost) / n_test), 1000)
+    return float(cost) / n_test * 1000
 
 
 def load_results(main_path: Path, shift_path: Path) -> dict[str, Any]:
@@ -27,17 +59,21 @@ def load_results(main_path: Path, shift_path: Path) -> dict[str, Any]:
     if n_test <= 0:
         raise ValueError("Positive test size required for cost normalization.")
 
-    def metrics(row: dict[str, Any]) -> dict[str, float]:
-        values = {
-            "quality": float(row["mean_quality"]),
-            "regret": float(row["mean_regret"]),
-            "cost_per_1000": float(row["mean_cost_usd"]) / n_test * 1000,
-            "savings": float(row["mean_savings_vs_strong"]),
+    def metrics(row: dict[str, Any]) -> dict[str, Any]:
+        restored = restore_exact_fields(row, *_MEAN_FIELDS)
+        savings = restored["mean_savings_vs_strong"]
+        values: dict[str, Any] = {
+            "quality": float(restored["mean_quality"]),
+            "regret": float(restored["mean_regret"]),
+            "cost_per_1000": _cost_per_1000(restored["mean_cost_usd"], n_test),
+            "savings": float(savings),
         }
         if any(not math.isfinite(v) for v in values.values()):
             raise ValueError("Non-finite result metric.")
         if not 0 <= values["quality"] <= 1 or not 0 <= values["regret"] <= 1:
             raise ValueError("Quality and regret must be bounded.")
+        if _retained(savings):
+            values["savings_exact"] = str(exact_fraction(savings))
         return values
 
     baselines = []
@@ -45,15 +81,8 @@ def load_results(main_path: Path, shift_path: Path) -> dict[str, Any]:
         rows = [r for r in main["baselines"] if r["policy"] == policy]
         if sorted(r["training_seed"] for r in rows) != sorted(seeds):
             raise ValueError("Baseline must cover each training seed exactly once.")
-        averaged = {
-            key: mean(r[key] for r in rows)
-            for key in (
-                "mean_quality",
-                "mean_regret",
-                "mean_cost_usd",
-                "mean_savings_vs_strong",
-            )
-        }
+        restored = [restore_exact_fields(row, *_MEAN_FIELDS) for row in rows]
+        averaged = {key: _average([row[key] for row in restored]) for key in _MEAN_FIELDS}
         baselines.append({"policy": policy, **metrics(averaged)})
     points = []
     expected = {(n, e) for n in study["calibration_sizes"] for e in main["epsilons"]}

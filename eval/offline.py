@@ -25,7 +25,7 @@ from certiroute.provenance import content_hash, model_identity
 from certiroute.router.predictor import load_predictor, save_weights
 from certiroute.router.scope import with_generation_defaults
 from eval.calibrate import PairedDataset
-from eval.exact_values import exact_fraction, exact_record
+from eval.exact_values import ExactFloat, exact_fraction, exact_record, format_percent
 from eval.fit_router import fit_router
 from eval.fixtures import FixtureRow, Pricing, TokenCounts, read_fixture, read_pricing
 from eval.manifest import DatasetManifest, read_manifest
@@ -199,7 +199,7 @@ async def compare(
                         "quality": math.fsum(x["quality"] for x in selected) / len(rows),
                         "regret": math.fsum(x["regret"] for x in selected) / len(rows),
                         "cost_usd": float(total_cost),
-                        "savings_vs_strong": float(1 - total_cost / strong_cost),
+                        "savings_vs_strong": ExactFloat(1 - total_cost / strong_cost),
                         "strong_fraction": sum(x["tier"] == "strong" for x in selected) / len(rows),
                     }
                 )
@@ -237,6 +237,16 @@ def code_provenance() -> dict[str, object]:
             for name in ("fastapi", "httpx", "pydantic", "PyYAML")
         },
     }
+
+
+def comparison_row(item: dict[str, Any]) -> str:
+    """One offline comparison row, with savings scaled from any retained rational."""
+    epsilon = item["epsilon"] if item["epsilon"] is not None else "—"
+    return (
+        f"| {item['policy']} | {epsilon} | "
+        f"{item['quality']:.2%} | {item['regret']:.4f} | {item['cost_usd']:.8f} | "
+        f"{format_percent(item['savings_vs_strong'])} | {item['strong_fraction']:.2%} |"
+    )
 
 
 def run(
@@ -358,11 +368,7 @@ def run(
         "|---|---:|---:|---:|---:|---:|---:|",
     ]
     for item in summaries:
-        report.append(
-            f"| {item['policy']} | {item['epsilon'] if item['epsilon'] is not None else '—'} | "
-            f"{item['quality']:.2%} | {item['regret']:.4f} | {item['cost_usd']:.8f} | "
-            f"{item['savings_vs_strong']:.2%} | {item['strong_fraction']:.2%} |"
-        )
+        report.append(comparison_row(item))
     report += [
         "",
         "One small held-out split is descriptive; it does not validate the CRC guarantee.",
