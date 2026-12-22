@@ -342,13 +342,14 @@ def summarize(
                     "mean_quality": exact_mean(r["quality"] for r in rows),
                     "mean_cost_usd": exact_mean(r["cost_usd"] for r in rows),
                     "mean_savings_vs_strong": exact_mean(r["savings_vs_strong"] for r in rows),
-                    "mean_strong_fraction": float(exact_mean(r["strong_fraction"] for r in rows)),
+                    "mean_strong_fraction": exact_mean(r["strong_fraction"] for r in rows),
                 },
                 "max_regret",
                 "mean_cost_usd",
                 "mean_savings_vs_strong",
                 "mean_regret",
                 "mean_quality",
+                "mean_strong_fraction",
                 "fraction_exceeding_epsilon",
             )
         )
@@ -602,7 +603,11 @@ def render_report(result: dict[str, Any]) -> str:
     ]
     for raw in result["summaries"]:
         row = restore_exact_fields(
-            raw, "mean_savings_vs_strong", "mean_quality", "fraction_exceeding_epsilon"
+            raw,
+            "mean_savings_vs_strong",
+            "mean_quality",
+            "mean_strong_fraction",
+            "fraction_exceeding_epsilon",
         )
         if row["epsilon"] is None:
             continue
@@ -614,7 +619,7 @@ def render_report(result: dict[str, Any]) -> str:
             f"{format_percent(exceedance, 1)} | "
             f"{format_percent(row['mean_quality'])} | "
             f"{format_percent(row['mean_savings_vs_strong'])} | "
-            f"{row['mean_strong_fraction']:.2%} | {row['non_rejection']} |"
+            f"{format_percent(row['mean_strong_fraction'])} | {row['non_rejection']} |"
         )
     lines += [
         "",

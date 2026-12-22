@@ -12,7 +12,15 @@ from typing import Any
 from certiroute.calibration.crc import crc_lambda
 from certiroute.monitor.drift import score_shift
 from certiroute.provenance import content_hash
-from eval.exact_values import ExactFloat, endpoint_exceeds, exact_fraction, exact_mean, exact_record
+from eval.exact_values import (
+    ExactFloat,
+    endpoint_exceeds,
+    exact_fraction,
+    exact_mean,
+    exact_record,
+    format_percent,
+    restore_exact_fields,
+)
 from eval.offline import code_provenance, write_json
 from eval.repeated import METRIC_FIELDS, ScoredRow, mean_interval, policy_metrics
 
@@ -105,11 +113,12 @@ def run(source: Path, out: Path, repeats: int = 1000) -> dict[str, Any]:
             ci = mean_interval(risks, comparisons=6, bounds=(0, 1))
             summary[arm] = exact_record(
                 {
-                    "mean_regret": float(exact_mean(risks)),
+                    "mean_regret": exact_mean(risks),
                     "regret_ci_family6": ci,
                     "non_rejection": not endpoint_exceeds(ci[0], 0.05),
                     "mean_savings": float(exact_mean(d[arm]["savings_vs_strong"] for d in draws)),
-                }
+                },
+                "mean_regret",
             )
         results.append(summary)
         with (out / (source_domain + "-to-" + target_domain + ".jsonl")).open("x") as f:
@@ -142,16 +151,26 @@ def run(source: Path, out: Path, repeats: int = 1000) -> dict[str, Any]:
         ],
     }
     write_json(out / "results.json", result)
+    (out / "REPORT.md").write_text(render_report(result), encoding="utf-8")
+    return result
+
+
+def render_report(result: dict[str, Any]) -> str:
+    """Format drift regret from the retained mean, including after a JSON reload."""
     lines = [
         "# Drift detection and recalibration replay",
         "",
         "| Shift | Detection | No-shift alarms | Before regret | Recalibrated regret |",
         "|---|---:|---:|---:|---:|",
     ]
-    for s in results:
+    for summary in result["summaries"]:
+        before = restore_exact_fields(summary["before"], "mean_regret")
+        after = restore_exact_fields(summary["recalibrated"], "mean_regret")
         lines.append(
-            f"| {s['direction']} | {s['detection_rate']:.1%} | {s['false_alarm_rate']:.1%} | "
-            f"{s['before']['mean_regret']:.3%} | {s['recalibrated']['mean_regret']:.3%} |"
+            f"| {summary['direction']} | {summary['detection_rate']:.1%} | "
+            f"{summary['false_alarm_rate']:.1%} | "
+            f"{format_percent(before['mean_regret'], 3)} | "
+            f"{format_percent(after['mean_regret'], 3)} |"
         )
     lines += [
         "",
@@ -160,8 +179,7 @@ def run(source: Path, out: Path, repeats: int = 1000) -> dict[str, Any]:
         "All splits, costs, detector-policy outcomes and adjusted intervals are saved. "
         "See docs/DRIFT.md; a missed alert does not trigger recalibration.",
     ]
-    (out / "REPORT.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
-    return result
+    return "\n".join(lines) + "\n"
 
 
 def main() -> None:

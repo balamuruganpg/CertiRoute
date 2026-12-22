@@ -13,7 +13,8 @@ const percent = (n, digits = 2, exact = null) => {
       }
     }
   }
-  return `${(100 * n).toFixed(digits)}%`;
+  // A binary-exact ratio has no sidecar, so half-even the float product.
+  return `${fixed(100 * n, digits)}%`;
 };
 // Python formats the nearest binary64 value with half-to-even. toFixed rounds half away from zero.
 const fixed = (value, digits) => {
