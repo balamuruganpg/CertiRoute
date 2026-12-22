@@ -28,6 +28,13 @@ def _retained(value: object) -> bool:
     return isinstance(value, ExactFloat) and value.exact != Fraction(value)
 
 
+def _exact_text(value: object) -> str | None:
+    if not _retained(value):
+        return None
+    assert isinstance(value, ExactFloat)
+    return str(value.exact)
+
+
 def _average(values: list[float]) -> float:
     if any(_retained(value) for value in values):
         return exact_mean(values)
@@ -35,7 +42,9 @@ def _average(values: list[float]) -> float:
 
 
 def _cost_per_1000(cost: float, n_test: int) -> float:
-    if isinstance(cost, ExactFloat) and cost.exact != Fraction(cost):
+    # Divide the retained rational once. A binary64 mean still mis-rounds when the
+    # float view is divided and then multiplied by the display scale.
+    if isinstance(cost, ExactFloat):
         return scaled_float(ExactFloat(exact_fraction(cost) / n_test), 1000)
     return float(cost) / n_test * 1000
 
@@ -72,8 +81,14 @@ def load_results(main_path: Path, shift_path: Path) -> dict[str, Any]:
             raise ValueError("Non-finite result metric.")
         if not 0 <= values["quality"] <= 1 or not 0 <= values["regret"] <= 1:
             raise ValueError("Quality and regret must be bounded.")
-        if _retained(savings):
-            values["savings_exact"] = str(exact_fraction(savings))
+        for label, source in (
+            ("quality", restored["mean_quality"]),
+            ("regret", restored["mean_regret"]),
+            ("savings", savings),
+        ):
+            exact = _exact_text(source)
+            if exact is not None:
+                values[f"{label}_exact"] = exact
         return values
 
     baselines = []
@@ -94,17 +109,20 @@ def load_results(main_path: Path, shift_path: Path) -> dict[str, Any]:
         if key in seen:
             raise ValueError("Duplicate operating points.")
         seen.add(key)
-        points.append(
-            {
-                "policy": "CertiRoute",
-                "calibration_size": key[0],
-                "epsilon": key[1],
-                "non_rejections": row["non_rejections"],
-                "cell_count": row["cell_count"],
-                "fraction_exceeding_epsilon": row["fraction_exceeding_epsilon"],
-                **metrics(row),
-            }
-        )
+        exceeded = restore_exact_fields(row, "fraction_exceeding_epsilon")
+        point = {
+            "policy": "CertiRoute",
+            "calibration_size": key[0],
+            "epsilon": key[1],
+            "non_rejections": row["non_rejections"],
+            "cell_count": row["cell_count"],
+            "fraction_exceeding_epsilon": float(row["fraction_exceeding_epsilon"]),
+            **metrics(row),
+        }
+        exact = _exact_text(exceeded["fraction_exceeding_epsilon"])
+        if exact is not None:
+            point["fraction_exceeding_epsilon_exact"] = exact
+        points.append(point)
     if seen != expected:
         raise ValueError("Incomplete operating points.")
     manifest = main["dataset_manifest"]

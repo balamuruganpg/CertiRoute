@@ -583,13 +583,13 @@ def render_report(result: dict[str, Any]) -> str:
         "|---:|---:|---|---:|---|---:|---:|",
     ]
     for raw in result["summaries"]:
-        row = restore_exact_fields(raw, "mean_savings_vs_strong")
+        row = restore_exact_fields(raw, "mean_savings_vs_strong", "fraction_exceeding_epsilon")
         low, high = row["seed_mean_regret_range"]
         lines.append(
             f"| {row['calibration_size']} | {row['epsilon']} | {row['policy']} | "
             f"{row['mean_regret']:.5f} | [{low:.5f}, {high:.5f}] | "
             f"{format_percent(row['mean_savings_vs_strong'])} | "
-            f"{row['fraction_exceeding_epsilon']:.1%} |"
+            f"{format_percent(row['fraction_exceeding_epsilon'], 1)} |"
         )
     lines += [
         "",

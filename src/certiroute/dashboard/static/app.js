@@ -27,7 +27,7 @@ function card(row, title, model, label, featured, strongCost) {
   element.innerHTML = '<div class="card-top"><h3></h3><span class="policy-label"></span></div><p class="model"></p><div class="quality"><b></b><span>quality</span></div><div class="small-metrics"><div><strong class="cost"></strong><span>est. cost / 1k requests</span></div><div><strong class="regret"></strong><span>mean clipped regret</span></div></div><div class="cost-track"><div class="cost-fill"></div></div><div class="cost-caption"><span>Cost vs strong-only</span><b></b></div>';
   const set = (selector, value) => { element.querySelector(selector).textContent = value; };
   set("h3", title); set(".policy-label", label); set(".model", model);
-  set(".quality b", percent(row.quality)); set(".cost", money(row.cost_per_1000)); set(".regret", percent(row.regret, 3));
+  set(".quality b", percent(row.quality, 2, row.quality_exact)); set(".cost", money(row.cost_per_1000)); set(".regret", percent(row.regret, 3, row.regret_exact));
   const relative = row.cost_per_1000 / strongCost;
   element.querySelector(".cost-fill").style.width = `${Math.min(100, relative * 100)}%`;
   set(".cost-caption b", `${(relative * 100).toFixed(1)}%`);
@@ -45,13 +45,13 @@ function render() {
     card(strong, "Strong-only", data.provenance.models.strong, "REFERENCE", false, strong.cost_per_1000),
     card(point, "CertiRoute", "Learned score + calibrated threshold", "LEARNED + CRC", true, strong.cost_per_1000),
   );
-  text("criterion", `Target ${percent(epsilon, 0)} · Measured regret ${percent(point.regret, 3)} · ${point.non_rejections}/${point.cell_count} training seeds meet non-rejection. This is not proof of validity; ${percent(point.fraction_exceeding_epsilon, 1)} of individual splits exceed the target.`);
+  text("criterion", `Target ${percent(epsilon, 0)} · Measured regret ${percent(point.regret, 3, point.regret_exact)} · ${point.non_rejections}/${point.cell_count} training seeds meet non-rejection. This is not proof of validity; ${percent(point.fraction_exceeding_epsilon, 1, point.fraction_exceeding_epsilon_exact)} of individual splits exceed the target.`);
   const find = (direction, arm) => data.shift.find(r => r.direction === direction && r.arm === arm && r.epsilon === epsilon);
   const before = find("long-to-short", "shifted"), after = find("long-to-short", "target-recalibrated"), reverse = find("short-to-long", "shifted");
   text("shift-target", percent(epsilon, 0)); text("shift-before", percent(before.mean_regret, 3)); text("shift-after", percent(after.mean_regret, 3));
   text("shift-failure", before.non_rejection ? "Does not reject target" : "Exceeds target · statistically rejected");
   text("shift-recovery", after.mean_within_target ? "Empirical mean within target" : "Empirical mean above target");
-  text("shift-note", `Separate study: ${data.shift_study.calibration_size} calibration + ${data.shift_study.test_size} test examples per group, ${data.shift_study.repeats.toLocaleString()} draws, one frozen router. Reverse transfer (short → long): ${percent(reverse.mean_regret, 3)} regret and ${percent(reverse.mean_savings_vs_strong)} savings. Recalibration uses separate labeled target examples.`);
+  text("shift-note", `Separate study: ${data.shift_study.calibration_size} calibration + ${data.shift_study.test_size} test examples per group, ${data.shift_study.repeats.toLocaleString()} draws, one frozen router. Reverse transfer (short → long): ${percent(reverse.mean_regret, 3)} regret and ${percent(reverse.mean_savings_vs_strong, 2, reverse.mean_savings_vs_strong_exact)} savings. Recalibration uses separate labeled target examples.`);
 }
 async function start() {
   try {
