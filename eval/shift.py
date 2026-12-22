@@ -5,6 +5,7 @@ import hashlib
 import json
 import random
 from collections import defaultdict
+from fractions import Fraction
 from pathlib import Path
 from statistics import mean, median
 from typing import Any
@@ -18,6 +19,7 @@ from certiroute.provenance import content_hash
 from certiroute.router.features import extract_features
 from certiroute.router.predictor import LearnedPredictor, save_weights
 from eval.exact_values import (
+    ExactFloat,
     endpoint_exceeds,
     exact_fraction,
     exact_mean,
@@ -121,7 +123,7 @@ def arm_summary(
     confidence: float,
     family: int,
 ) -> dict[str, Any]:
-    """Aggregate one shift arm and keep exact savings for display scaling."""
+    """Aggregate one shift arm and keep exact savings, regret, and exceedance."""
     risks = [r["regret"] for r in observations]
     mean_regret_value = exact_mean(risks)
     interval = mean_interval(risks, confidence, family, (0, 1))
@@ -134,22 +136,24 @@ def arm_summary(
         for field in METRIC_FIELDS
         if field != "regret"
     }
+    exceedances = sum(exact_fraction(r) > epsilon for r in risks)
     return exact_record(
         {
             "direction": direction,
             "arm": arm,
             "epsilon": epsilon,
-            "mean_regret": float(mean_regret_value),
+            "mean_regret": mean_regret_value,
             "regret_ci_bonferroni": interval,
             "mean_within_target": exact_fraction(mean_regret_value) <= epsilon,
             "non_rejection": not endpoint_exceeds(interval[0], epsilon),
-            "fraction_exceeding_epsilon": sum(exact_fraction(r) > epsilon for r in risks)
-            / len(risks),
+            "fraction_exceeding_epsilon": ExactFloat(Fraction(exceedances, len(risks))),
             "regret_quantiles": {str(p): quantile(risks, p) for p in (0.05, 0.5, 0.95)},
             **means,
             "mean_threshold": mean(r["threshold"] for r in observations),
         },
         "mean_savings_vs_strong",
+        "mean_regret",
+        "fraction_exceeding_epsilon",
     )
 
 
@@ -275,10 +279,13 @@ def run(
         "sizes": {"train": len(train), **{name: len(ids) for name, ids in domains.items()}},
         "training_median_question_characters": boundary,
         "domain_diagnostics": {
-            name: {
-                "mean_question_characters": mean(lengths[i] for i in indices),
-                **policy_metrics([scored[i] for i in indices], [1.0] * len(indices)),
-            }
+            name: exact_record(
+                {
+                    "mean_question_characters": mean(lengths[i] for i in indices),
+                    **policy_metrics([scored[i] for i in indices], [1.0] * len(indices)),
+                },
+                "quality",
+            )
             for name, indices in domains.items()
         },
         "config": config.model_dump(mode="json"),
@@ -354,14 +361,14 @@ def render_report(result: dict[str, Any]) -> str:
         "|---|---|---:|---:|---|---|---|---:|---:|",
     ]
     for raw in result["summaries"]:
-        row = restore_exact_fields(raw, "mean_savings_vs_strong")
+        row = restore_exact_fields(raw, "mean_savings_vs_strong", "fraction_exceeding_epsilon")
         low, high = row["regret_ci_bonferroni"]
         lines.append(
             f"| {row['direction']} | {row['arm']} | {row['epsilon']:g} | "
             f"{row['mean_regret']:.5f} | [{low:.5f}, {high:.5f}] | "
             f"{'yes' if row['mean_within_target'] else 'no'} | "
             f"{'no' if row['non_rejection'] else 'yes'} | "
-            f"{row['fraction_exceeding_epsilon']:.1%} | "
+            f"{format_percent(row['fraction_exceeding_epsilon'], 1)} | "
             f"{format_percent(row['mean_savings_vs_strong'])} |"
         )
     lines += [
@@ -373,10 +380,11 @@ def render_report(result: dict[str, Any]) -> str:
         "| Domain | Mean question characters | Cheap-only regret | Cheap accuracy |",
         "|---|---:|---:|---:|",
     ]
-    for domain, row in result["domain_diagnostics"].items():
+    for domain, raw in result["domain_diagnostics"].items():
+        row = restore_exact_fields(raw, "quality")
         lines.append(
             f"| {domain} | {row['mean_question_characters']:.1f} | "
-            f"{row['regret']:.5f} | {row['quality']:.2%} |"
+            f"{row['regret']:.5f} | {format_percent(row['quality'])} |"
         )
     lines += [
         "",

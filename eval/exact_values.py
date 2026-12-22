@@ -51,7 +51,8 @@ def format_percent(value: float, places: int = 2) -> str:
     return f"{scaled_float(value, 100):.{places}f}%"
 
 
-def _exact_sidecar(value: object) -> str | None:
+def exact_text(value: object) -> str | None:
+    """Sidecar text for a retained rational, including ratios past the digit limit."""
     if isinstance(value, ExactFloat) and value.exact != Fraction(value):
         try:
             return str(value.exact)
@@ -59,6 +60,10 @@ def _exact_sidecar(value: object) -> str | None:
             # Means of many distinct ratios can exceed the integer string limit.
             return f"{Decimal(value.exact.numerator)}/{Decimal(value.exact.denominator)}"
     return None
+
+
+def _exact_sidecar(value: object) -> str | None:
+    return exact_text(value)
 
 
 def _restore_exact(exact: str) -> ExactFloat:
@@ -82,6 +87,10 @@ def exact_record(record: dict[str, Any], *fields: str) -> dict[str, Any]:
             exact_values = [_exact_sidecar(item) for item in value]
             if any(item is not None for item in exact_values):
                 result[field + "_exact"] = exact_values
+        elif isinstance(value, dict):
+            exact_map = {key: _exact_sidecar(item) for key, item in value.items()}
+            if any(item is not None for item in exact_map.values()):
+                result[field + "_exact"] = exact_map
         else:
             exact = _exact_sidecar(value)
             if exact is not None:
@@ -112,6 +121,13 @@ def restore_exact_fields(record: dict[str, Any], *fields: str) -> dict[str, Any]
                 _restore_exact(item) if item is not None else value
                 for value, item in zip(values[field], exact, strict=True)
             ]
+        elif isinstance(exact, dict):
+            current = values[field]
+            restored_map = {}
+            for key, item in current.items():
+                sidecar = exact.get(key)
+                restored_map[key] = _restore_exact(sidecar) if isinstance(sidecar, str) else item
+            values[field] = restored_map
         elif exact is not None:
             values[field] = _restore_exact(exact)
     return values

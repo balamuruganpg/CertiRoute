@@ -9,13 +9,45 @@ const percent = (n, digits = 2, exact = null) => {
       const scaled = numerator * 100;
       if (Number.isSafeInteger(numerator) && Number.isSafeInteger(denominator)
           && Number.isSafeInteger(scaled) && denominator !== 0) {
-        return `${(scaled / denominator).toFixed(digits)}%`;
+        return `${fixed(scaled / denominator, digits)}%`;
       }
     }
   }
   return `${(100 * n).toFixed(digits)}%`;
 };
-const money = n => `$${n.toFixed(2)}`;
+// Python formats the nearest binary64 value with half-to-even. toFixed rounds half away from zero.
+const fixed = (value, digits) => {
+  if (!Number.isFinite(value)) return Number(value).toString();
+  const negative = value < 0 || Object.is(value, -0);
+  const buffer = new ArrayBuffer(8);
+  const view = new DataView(buffer);
+  view.setFloat64(0, Math.abs(value));
+  const bits = view.getBigUint64(0);
+  const biased = Number((bits >> 52n) & 0x7ffn);
+  const fractionBits = bits & ((1n << 52n) - 1n);
+  let numer;
+  let exp;
+  if (biased === 0) {
+    numer = fractionBits;
+    exp = 1074n;
+  } else {
+    numer = fractionBits | (1n << 52n);
+    exp = BigInt(1075 - biased);
+  }
+  let denom = 1n;
+  if (exp > 0n) denom = 1n << exp;
+  else numer <<= -exp;
+  const scale = 10n ** BigInt(digits);
+  const scaled = numer * scale;
+  let quot = scaled / denom;
+  const rem = scaled % denom;
+  if (rem * 2n > denom || (rem * 2n === denom && (quot & 1n) === 1n)) quot += 1n;
+  const text = quot.toString().padStart(digits + 1, "0");
+  const whole = digits === 0 ? text : text.slice(0, -digits);
+  const body = digits === 0 ? whole : `${whole}.${text.slice(-digits)}`;
+  return `${negative ? "-" : ""}${body}`;
+};
+const money = n => `$${fixed(n, 2)}`;
 let data;
 function text(id, value) { byId(id).textContent = value; }
 function option(select, value, label) {
@@ -30,7 +62,7 @@ function card(row, title, model, label, featured, strongCost) {
   set(".quality b", percent(row.quality, 2, row.quality_exact)); set(".cost", money(row.cost_per_1000)); set(".regret", percent(row.regret, 3, row.regret_exact));
   const relative = row.cost_per_1000 / strongCost;
   element.querySelector(".cost-fill").style.width = `${Math.min(100, relative * 100)}%`;
-  set(".cost-caption b", `${(relative * 100).toFixed(1)}%`);
+  set(".cost-caption b", `${fixed(relative * 100, 1)}%`);
   return element;
 }
 function render() {
@@ -48,10 +80,10 @@ function render() {
   text("criterion", `Target ${percent(epsilon, 0)} · Measured regret ${percent(point.regret, 3, point.regret_exact)} · ${point.non_rejections}/${point.cell_count} training seeds meet non-rejection. This is not proof of validity; ${percent(point.fraction_exceeding_epsilon, 1, point.fraction_exceeding_epsilon_exact)} of individual splits exceed the target.`);
   const find = (direction, arm) => data.shift.find(r => r.direction === direction && r.arm === arm && r.epsilon === epsilon);
   const before = find("long-to-short", "shifted"), after = find("long-to-short", "target-recalibrated"), reverse = find("short-to-long", "shifted");
-  text("shift-target", percent(epsilon, 0)); text("shift-before", percent(before.mean_regret, 3)); text("shift-after", percent(after.mean_regret, 3));
+  text("shift-target", percent(epsilon, 0)); text("shift-before", percent(before.mean_regret, 3, before.mean_regret_exact)); text("shift-after", percent(after.mean_regret, 3, after.mean_regret_exact));
   text("shift-failure", before.non_rejection ? "Does not reject target" : "Exceeds target · statistically rejected");
   text("shift-recovery", after.mean_within_target ? "Empirical mean within target" : "Empirical mean above target");
-  text("shift-note", `Separate study: ${data.shift_study.calibration_size} calibration + ${data.shift_study.test_size} test examples per group, ${data.shift_study.repeats.toLocaleString()} draws, one frozen router. Reverse transfer (short → long): ${percent(reverse.mean_regret, 3)} regret and ${percent(reverse.mean_savings_vs_strong, 2, reverse.mean_savings_vs_strong_exact)} savings. Recalibration uses separate labeled target examples.`);
+  text("shift-note", `Separate study: ${data.shift_study.calibration_size} calibration + ${data.shift_study.test_size} test examples per group, ${data.shift_study.repeats.toLocaleString()} draws, one frozen router. Reverse transfer (short → long): ${percent(reverse.mean_regret, 3, reverse.mean_regret_exact)} regret and ${percent(reverse.mean_savings_vs_strong, 2, reverse.mean_savings_vs_strong_exact)} savings. Recalibration uses separate labeled target examples.`);
 }
 async function start() {
   try {

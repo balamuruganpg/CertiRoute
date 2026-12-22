@@ -325,19 +325,21 @@ def summarize(
                     "epsilon": epsilon,
                     "probability": probability,
                     "repeats": len(rows),
-                    "mean_regret": float(exact_mean(risks)),
+                    "mean_regret": exact_mean(risks),
                     "regret_ci": mean_interval(risks, study.confidence, bounds=(0, 1)),
                     "regret_ci_bonferroni": adjusted,
                     "regret_quantiles": {str(p): quantile(risks, p) for p in (0.05, 0.5, 0.95)},
                     "max_regret": max(risks, key=exact_fraction),
                     "fraction_exceeding_epsilon": {
-                        str(e): sum(exact_fraction(risk) > e for risk in risks) / len(risks)
+                        str(e): ExactFloat(
+                            Fraction(sum(exact_fraction(risk) > e for risk in risks), len(risks))
+                        )
                         for e in epsilons
                     },
                     "non_rejection": not endpoint_exceeds(adjusted[0], epsilon)
                     if epsilon is not None
                     else None,
-                    "mean_quality": float(exact_mean(r["quality"] for r in rows)),
+                    "mean_quality": exact_mean(r["quality"] for r in rows),
                     "mean_cost_usd": exact_mean(r["cost_usd"] for r in rows),
                     "mean_savings_vs_strong": exact_mean(r["savings_vs_strong"] for r in rows),
                     "mean_strong_fraction": float(exact_mean(r["strong_fraction"] for r in rows)),
@@ -345,6 +347,9 @@ def summarize(
                 "max_regret",
                 "mean_cost_usd",
                 "mean_savings_vs_strong",
+                "mean_regret",
+                "mean_quality",
+                "fraction_exceeding_epsilon",
             )
         )
     comparisons = []
@@ -596,15 +601,19 @@ def render_report(result: dict[str, Any]) -> str:
         "|---|---:|---:|---|---:|---:|---:|---:|---|",
     ]
     for raw in result["summaries"]:
-        row = restore_exact_fields(raw, "mean_savings_vs_strong")
+        row = restore_exact_fields(
+            raw, "mean_savings_vs_strong", "mean_quality", "fraction_exceeding_epsilon"
+        )
         if row["epsilon"] is None:
             continue
         low, high = row["regret_ci_bonferroni"]
+        exceedance = row["fraction_exceeding_epsilon"][str(row["epsilon"])]
         lines.append(
             f"| {row['policy']} | {row['epsilon']} | {row['mean_regret']:.5f} | "
             f"[{low:.5f}, {high:.5f}] | "
-            f"{row['fraction_exceeding_epsilon'][str(row['epsilon'])]:.1%} | "
-            f"{row['mean_quality']:.2%} | {format_percent(row['mean_savings_vs_strong'])} | "
+            f"{format_percent(exceedance, 1)} | "
+            f"{format_percent(row['mean_quality'])} | "
+            f"{format_percent(row['mean_savings_vs_strong'])} | "
             f"{row['mean_strong_fraction']:.2%} | {row['non_rejection']} |"
         )
     lines += [
@@ -619,14 +628,15 @@ def render_report(result: dict[str, Any]) -> str:
         "|---|---:|---:|---:|---:|",
     ]
     for raw in result["summaries"]:
-        row = restore_exact_fields(raw, "mean_savings_vs_strong")
+        row = restore_exact_fields(raw, "mean_savings_vs_strong", "mean_quality")
         if row["epsilon"] is not None:
             continue
         probability = row["probability"] if row["probability"] is not None else "—"
         lines.append(
             f"| {row['policy']} | {probability} | "
             f"{row['mean_regret']:.5f} | "
-            f"{row['mean_quality']:.2%} | {format_percent(row['mean_savings_vs_strong'])} |"
+            f"{format_percent(row['mean_quality'])} | "
+            f"{format_percent(row['mean_savings_vs_strong'])} |"
         )
     lines += [
         "",

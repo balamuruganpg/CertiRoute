@@ -12,6 +12,7 @@ from eval.exact_values import (
     ExactFloat,
     exact_fraction,
     exact_mean,
+    exact_text,
     restore_exact_fields,
     scaled_float,
 )
@@ -29,10 +30,8 @@ def _retained(value: object) -> bool:
 
 
 def _exact_text(value: object) -> str | None:
-    if not _retained(value):
-        return None
-    assert isinstance(value, ExactFloat)
-    return str(value.exact)
+    # str(Fraction) raises once the numerator exceeds the integer digit limit.
+    return exact_text(value)
 
 
 def _average(values: list[float]) -> float:
