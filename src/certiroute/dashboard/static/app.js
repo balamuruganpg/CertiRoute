@@ -61,9 +61,13 @@ function card(row, title, model, label, featured, strongCost) {
   const set = (selector, value) => { element.querySelector(selector).textContent = value; };
   set("h3", title); set(".policy-label", label); set(".model", model);
   set(".quality b", percent(row.quality, 2, row.quality_exact)); set(".cost", money(row.cost_per_1000)); set(".regret", percent(row.regret, 3, row.regret_exact));
+  // The loader rounds the retained cost ratio times 100 once. The quotient of two
+  // scaled float costs is only a fallback when that ratio is undefined.
+  const share = row.cost_percent_of_strong;
+  const retained = typeof share === "number";
   const relative = row.cost_per_1000 / strongCost;
-  element.querySelector(".cost-fill").style.width = `${Math.min(100, relative * 100)}%`;
-  set(".cost-caption b", `${fixed(relative * 100, 1)}%`);
+  element.querySelector(".cost-fill").style.width = `${Math.min(100, retained ? share : relative * 100)}%`;
+  set(".cost-caption b", `${retained ? fixed(share, 1) : fixed(relative * 100, 1)}%`);
   return element;
 }
 function render() {

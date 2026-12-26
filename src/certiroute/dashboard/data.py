@@ -48,6 +48,16 @@ def _cost_per_1000(cost: float, n_test: int) -> float:
     return float(cost) / n_test * 1000
 
 
+def _percent_of_strong(cost: float, strong_cost: float) -> float | None:
+    # One rounding of the retained cost ratio times 100. The test-size and
+    # per-1000 scales cancel, so the quotient of two scaled floats is not used.
+    strong = exact_fraction(strong_cost)
+    if strong == 0:
+        return None
+    percent = scaled_float(ExactFloat(exact_fraction(cost) / strong), 100)
+    return percent if math.isfinite(percent) else None
+
+
 def load_results(main_path: Path, shift_path: Path) -> dict[str, Any]:
     main_bytes, shift_bytes = main_path.read_bytes(), shift_path.read_bytes()
     main, shift = json.loads(main_bytes), json.loads(shift_bytes)
@@ -67,7 +77,7 @@ def load_results(main_path: Path, shift_path: Path) -> dict[str, Any]:
     if n_test <= 0:
         raise ValueError("Positive test size required for cost normalization.")
 
-    def metrics(row: dict[str, Any]) -> dict[str, Any]:
+    def metrics(row: dict[str, Any], strong_cost: float) -> dict[str, Any]:
         restored = restore_exact_fields(row, *_MEAN_FIELDS)
         savings = restored["mean_savings_vs_strong"]
         values: dict[str, Any] = {
@@ -80,6 +90,9 @@ def load_results(main_path: Path, shift_path: Path) -> dict[str, Any]:
             raise ValueError("Non-finite result metric.")
         if not 0 <= values["quality"] <= 1 or not 0 <= values["regret"] <= 1:
             raise ValueError("Quality and regret must be bounded.")
+        values["cost_percent_of_strong"] = _percent_of_strong(
+            restored["mean_cost_usd"], strong_cost
+        )
         for label, source in (
             ("quality", restored["mean_quality"]),
             ("regret", restored["mean_regret"]),
@@ -90,14 +103,17 @@ def load_results(main_path: Path, shift_path: Path) -> dict[str, Any]:
                 values[f"{label}_exact"] = exact
         return values
 
-    baselines = []
+    averaged: dict[str, dict[str, float]] = {}
     for policy in ("cheap-only", "strong-only"):
         rows = [r for r in main["baselines"] if r["policy"] == policy]
         if sorted(r["training_seed"] for r in rows) != sorted(seeds):
             raise ValueError("Baseline must cover each training seed exactly once.")
         restored = [restore_exact_fields(row, *_MEAN_FIELDS) for row in rows]
-        averaged = {key: _average([row[key] for row in restored]) for key in _MEAN_FIELDS}
-        baselines.append({"policy": policy, **metrics(averaged)})
+        averaged[policy] = {key: _average([row[key] for row in restored]) for key in _MEAN_FIELDS}
+    strong_cost = averaged["strong-only"]["mean_cost_usd"]
+    baselines = [
+        {"policy": policy, **metrics(values, strong_cost)} for policy, values in averaged.items()
+    ]
     points = []
     expected = {(n, e) for n in study["calibration_sizes"] for e in main["epsilons"]}
     seen = set()
@@ -116,7 +132,7 @@ def load_results(main_path: Path, shift_path: Path) -> dict[str, Any]:
             "non_rejections": row["non_rejections"],
             "cell_count": row["cell_count"],
             "fraction_exceeding_epsilon": float(row["fraction_exceeding_epsilon"]),
-            **metrics(row),
+            **metrics(row, strong_cost),
         }
         exact = _exact_text(exceeded["fraction_exceeding_epsilon"])
         if exact is not None:

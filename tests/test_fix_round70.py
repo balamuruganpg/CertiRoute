@@ -19,12 +19,10 @@ from eval.shift import render_report as render_shift
 
 ROOT = Path(__file__).resolve().parents[1]
 RETAINED_ROW = (
-    "| CertiRoute | 0.5 | 0.28750 | [0.18770, 0.38730] | "
-    "28.8% | 0.04% | 3.12% | 0.04% | True |"
+    "| CertiRoute | 0.5 | 0.28750 | [0.18770, 0.38730] | 28.8% | 0.04% | 3.12% | 0.04% | True |"
 )
 LEGACY_STRONG_ROW = (
-    "| CertiRoute | 0.5 | 0.28750 | [0.18770, 0.38730] | "
-    "28.8% | 0.04% | 3.12% | 0.03% | True |"
+    "| CertiRoute | 0.5 | 0.28750 | [0.18770, 0.38730] | 28.8% | 0.04% | 3.12% | 0.03% | True |"
 )
 
 

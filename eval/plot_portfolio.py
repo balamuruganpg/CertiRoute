@@ -46,8 +46,9 @@ def render(root: Path, out: Path) -> None:
     )
     policies = ["cheap-only", "strong-only", "CertiRoute"]
     colors = ["#94a3b8", "#334e70", "#007e80"]
+    # Percent labels scale any saved exact sidecar once, as format_percent does.
     live = {
-        name: restore_exact_fields(row, "cost_usd")
+        name: restore_exact_fields(row, "quality", "cost_usd", "regret")
         for name, row in data["live"]["summaries"].items()
     }
     saving = recorded_savings_percent(
@@ -63,7 +64,7 @@ def render(root: Path, out: Path) -> None:
         [110, 0.10, 65],
         strict=True,
     ):
-        values = [live[p][field] * scale for p in policies]
+        values = [scaled_float(live[p][field], scale) for p in policies]
         ax.barh(policies, values, color=colors, height=0.55)
         ax.invert_yaxis()
         ax.set_xlim(0, limit)
@@ -80,7 +81,7 @@ def render(root: Path, out: Path) -> None:
         0.035,
         0.82,
         f"{saving:.2f}% recorded cost savings; "
-        f"{live['CertiRoute']['regret'] * 100:.2f}% regret exceeds the 5% target.",
+        f"{scaled_float(live['CertiRoute']['regret'], 100):.2f}% regret exceeds the 5% target.",
         fontsize=12,
     )
     fig.text(
@@ -96,7 +97,10 @@ def render(root: Path, out: Path) -> None:
 
     fig, axes = plt.subplots(1, 2, figsize=(13, 4), layout="constrained")
     for ax, summary in zip(axes, data["drift"]["summaries"], strict=True):
-        values = [summary[k]["mean_regret"] * 100 for k in ("before", "recalibrated")]
+        values = [
+            scaled_float(restore_exact_fields(summary[k], "mean_regret")["mean_regret"], 100)
+            for k in ("before", "recalibrated")
+        ]
         ax.barh(
             ["Transfer unchanged", "Target recalibration"],
             values,
