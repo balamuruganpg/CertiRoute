@@ -1,13 +1,13 @@
 """Project published study aggregates into one comparable dashboard payload."""
 
 import hashlib
-import json
 import math
 from fractions import Fraction
 from pathlib import Path
 from statistics import mean
 from typing import Any
 
+from certiroute import strict_json
 from certiroute.exact_values import (
     ExactFloat,
     exact_fraction,
@@ -58,9 +58,24 @@ def _percent_of_strong(cost: float, strong_cost: float) -> float | None:
     return percent if math.isfinite(percent) else None
 
 
+def _load_study(raw: bytes) -> Any:
+    # Duplicate keys, NaN and Infinity are malformed: Python's last-wins parse
+    # would serve a metric that another reader of the same file does not see.
+    return strict_json.loads(raw)
+
+
+def _checked_shift_rows(rows: object) -> list[dict[str, Any]]:
+    # The client prefers `*_exact` sidecars; each must match its saved float.
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        raise ValueError("Shift summaries must be a list of objects.")
+    for row in rows:
+        restore_exact_fields(row, *(key[: -len("_exact")] for key in row if key.endswith("_exact")))
+    return rows
+
+
 def load_results(main_path: Path, shift_path: Path) -> dict[str, Any]:
     main_bytes, shift_bytes = main_path.read_bytes(), shift_path.read_bytes()
-    main, shift = json.loads(main_bytes), json.loads(shift_bytes)
+    main, shift = _load_study(main_bytes), _load_study(shift_bytes)
     if (
         main["kind"] != "offline_calibration_seed_sensitivity"
         or shift["kind"] != "offline_within_gsm8k_length_shift"
@@ -146,7 +161,7 @@ def load_results(main_path: Path, shift_path: Path) -> dict[str, Any]:
         "operating_points": points,
         "epsilons": main["epsilons"],
         "calibration_sizes": study["calibration_sizes"],
-        "shift": shift["summaries"],
+        "shift": _checked_shift_rows(shift["summaries"]),
         "shift_study": shift["study"],
         "provenance": {
             "examples": len(manifest["selected_source_indices"]),

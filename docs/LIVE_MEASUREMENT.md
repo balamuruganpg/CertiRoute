@@ -167,9 +167,13 @@ reserve that has no settle, at that reserved amount, and marks the line
 provisional recovery charge. Once an actual settlement exists, later rows can
 raise the charge, including later recovery rows. Replay skips negative amounts
 even when float conversion would round them to zero. Skipped rows stay in the
-journal. A torn final line is copied to
-`build/live-budget.jsonl.quarantine` and the intact prefix is what reloads; a damaged
-line that is followed by a valid entry still refuses to load. The meter prices
+journal. A torn final append (a last line with no line ending that starts with `{`
+and holds printable ASCII, or NUL padding) is copied to
+`build/live-budget.jsonl.quarantine` and the intact prefix is what reloads. Any
+other damaged line refuses to load and leaves the file unchanged. That includes a
+complete line that does not parse as JSON, another encoding such as UTF-16, and raw
+control bytes. A UTF-8 BOM at the start of a line is ignored, so the record still
+counts. The meter prices
 complete usage received before an interruption, including usage in a complete SSE
 event or JSON object. An invalid UTF-8 tail leaves complete JSON documents in
 the valid prefix available for settlement. The meter checks candidate payloads

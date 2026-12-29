@@ -867,27 +867,52 @@ def _parse_journal_int(text: str) -> int | None:
         return None
 
 
-def _later_journal_line_parses(lines: list[bytes]) -> bool:
-    for line in lines:
-        try:
-            text = line.decode("utf-8").strip()
-        except UnicodeDecodeError:
-            continue
-        if not text:
-            continue
-        try:
-            json.loads(text, parse_int=_parse_journal_int)
-        except json.JSONDecodeError:
-            continue
-        return True
-    return False
+_UNREADABLE = object()
+
+
+def _journal_value(line: bytes) -> object:
+    """The JSON value on one journal line, or `_UNREADABLE`.
+
+    A leading UTF-8 BOM is an editor's encoding marker, not part of the record.
+    """
+    try:
+        text = line.removeprefix(BOM_UTF8).decode("utf-8")
+    except UnicodeDecodeError:
+        return _UNREADABLE
+    if not text.strip():
+        return _UNREADABLE
+    try:
+        return json.loads(text, parse_int=_parse_journal_int, parse_float=JSONFloat)
+    except json.JSONDecodeError:
+        return _UNREADABLE
+
+
+def _is_torn_tail(lines: list[bytes]) -> bool:
+    """Whether the unreadable rest of a journal can only be an unfinished append.
+
+    Each append is one ASCII `json.dumps` row, fsynced before the next, so only
+    the last row can be torn: it has no line ending, starts with `{` and holds
+    printable ASCII, possibly followed by NUL padding. Blank lines before it are
+    harmless. A complete line that does not parse (another encoding, a raw
+    control byte, invalid JSON) is corruption, not a tear.
+    """
+    *complete, last = lines
+    if any(line.removeprefix(BOM_UTF8).strip() for line in complete):
+        return False
+    if last.endswith((b"\n", b"\r")):
+        return not last.removeprefix(BOM_UTF8).strip()
+    if _journal_value(last) is not _UNREADABLE:
+        return False
+    body = last.rstrip(b"\x00")
+    return not body or (body.startswith(b"{") and all(0x20 <= byte < 0x7F for byte in body))
 
 
 def _split_journal(raw: bytes) -> tuple[list[Any], int]:
-    """Parse an intact JSONL prefix. A torn tail is everything after it.
+    """Parse an intact JSONL prefix. A torn final append is everything after it.
 
-    A bad line that is followed by a valid JSON line is corruption, not a tear,
-    and still raises. The returned length is the prefix to keep.
+    Any other unreadable line is corruption and raises, so a complete record
+    that fails to parse is never quarantined out of the ledger. The returned
+    length is the prefix to keep.
     """
     if not raw:
         return [], 0
@@ -895,22 +920,13 @@ def _split_journal(raw: bytes) -> tuple[list[Any], int]:
     events: list[Any] = []
     prefix_len = 0
     for index, line in enumerate(lines):
-        try:
-            text = line.decode("utf-8")
-        except UnicodeDecodeError as exc:
-            if _later_journal_line_parses(lines[index + 1 :]):
-                raise ValueError("Journal encoding breaks before a later entry") from exc
-            return events, prefix_len
-        if not text.strip():
-            if _later_journal_line_parses(lines[index + 1 :]):
-                raise json.JSONDecodeError("Blank journal line", text, 0)
-            return events, prefix_len
-        try:
-            event = json.loads(text, parse_int=_parse_journal_int, parse_float=JSONFloat)
-        except json.JSONDecodeError:
-            if _later_journal_line_parses(lines[index + 1 :]):
-                raise
-            return events, prefix_len
+        event = _journal_value(line)
+        if event is _UNREADABLE:
+            if _is_torn_tail(lines[index:]):
+                return events, prefix_len
+            raise ValueError(
+                f"Journal line {index + 1} is damaged; only a torn final append is skipped"
+            )
         if not isinstance(event, dict):
             raise ValueError("Invalid journal event")
         events.append(event)

@@ -1,11 +1,12 @@
 """Environment secrets and validated YAML configuration; no network side effects."""
 
 from pathlib import Path
-from typing import Literal, Self
+from typing import Annotated, Literal, Self
 
 import yaml
 from pydantic import (
     BaseModel,
+    BeforeValidator,
     ConfigDict,
     Field,
     HttpUrl,
@@ -104,6 +105,18 @@ class ConfigModel(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
 
 
+def _reject_boolean(value: object) -> object:
+    # YAML 1.1 reads yes/no/on/off/true as booleans, and pydantic would coerce
+    # them to 1 or 0: `default_epsilon: yes` would become the vacuous target 1.0.
+    if isinstance(value, bool):
+        raise ValueError("A boolean is not a number.")
+    return value
+
+
+NumberNotBool = Annotated[float, BeforeValidator(_reject_boolean)]
+IntegerNotBool = Annotated[int, BeforeValidator(_reject_boolean)]
+
+
 class ProviderConfig(ConfigModel):
     base_url: HttpUrl
     model: str = Field(min_length=1)
@@ -120,8 +133,8 @@ class ModelsConfig(ConfigModel):
 
 class CalibrationConfig(ConfigModel):
     artifact: Path
-    allowed_epsilons: list[float] = Field(min_length=1)
-    default_epsilon: float = Field(gt=0, le=1)
+    allowed_epsilons: list[NumberNotBool] = Field(min_length=1)
+    default_epsilon: NumberNotBool = Field(gt=0, le=1)
 
     @model_validator(mode="after")
     def validate_grid(self) -> Self:
@@ -157,9 +170,9 @@ class RouterConfig(ConfigModel):
 
 
 class ScopeConfig(ConfigModel):
-    max_chars: int = Field(default=16000, gt=0)
+    max_chars: IntegerNotBool = Field(default=16000, gt=0)
     temperature: Literal[0] = 0
-    max_tokens: int = Field(default=256, gt=0)
+    max_tokens: IntegerNotBool = Field(default=256, gt=0)
     top_p: Literal[1] = 1
     stop: list[str] | None = Field(default=None, min_length=1, max_length=4)
 

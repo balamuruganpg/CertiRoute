@@ -79,7 +79,12 @@ def _exact_sidecar(value: object) -> str | None:
     return exact_text(value)
 
 
-def _restore_exact(exact: str) -> ExactFloat:
+def _restore_exact(exact: str, saved: object) -> ExactFloat:
+    """Sidecar rational for a saved float. It must round to that float.
+
+    A sidecar only adds precision lost on rounding. One that denotes a different
+    number would silently replace the saved metric, so it is malformed.
+    """
     try:
         fraction = Fraction(exact)
     except ValueError:
@@ -87,7 +92,10 @@ def _restore_exact(exact: str) -> ExactFloat:
         if not (numerator.removeprefix("-").isdecimal() and denominator.isdecimal()):
             raise
         fraction = Fraction(int(Decimal(numerator)), int(Decimal(denominator)))
-    return ExactFloat(fraction)
+    restored = ExactFloat(fraction)
+    if isinstance(saved, bool) or not isinstance(saved, (int, float)) or float(restored) != saved:
+        raise ValueError("Exact sidecar does not match its saved value.")
+    return restored
 
 
 def exact_record(record: dict[str, Any], *fields: str) -> dict[str, Any]:
@@ -131,7 +139,7 @@ def restore_exact_fields(record: dict[str, Any], *fields: str) -> dict[str, Any]
         exact = values.pop(field + "_exact", None)
         if isinstance(exact, list):
             values[field] = [
-                _restore_exact(item) if item is not None else value
+                _restore_exact(item, value) if item is not None else value
                 for value, item in zip(values[field], exact, strict=True)
             ]
         elif isinstance(exact, dict):
@@ -139,8 +147,10 @@ def restore_exact_fields(record: dict[str, Any], *fields: str) -> dict[str, Any]
             restored_map = {}
             for key, item in current.items():
                 sidecar = exact.get(key)
-                restored_map[key] = _restore_exact(sidecar) if isinstance(sidecar, str) else item
+                restored_map[key] = (
+                    _restore_exact(sidecar, item) if isinstance(sidecar, str) else item
+                )
             values[field] = restored_map
         elif exact is not None:
-            values[field] = _restore_exact(exact)
+            values[field] = _restore_exact(exact, values.get(field))
     return values

@@ -1,5 +1,25 @@
 # Changelog
 
+## Round 46
+
+- The live budget journal no longer quarantines a complete record. Only an
+  unfinished final append counts as torn: a last line with no line ending that
+  starts with `{` and holds printable ASCII, or NUL padding. Any other unreadable
+  line fails closed and leaves the journal untouched. Before this, a complete line
+  that failed to parse with nothing valid after it (a raw form feed, UTF-16 bytes,
+  invalid UTF-8) was quarantined and the journal truncated. The budget could then
+  replay at $0.00 and spend the cap again.
+- A UTF-8 BOM at the start of a journal line is ignored, so a BOM-prefixed
+  reservation keeps its hold instead of being quarantined.
+- YAML booleans (`yes`, `on`, `true`) no longer load as 1.0 in
+  `calibration.allowed_epsilons` or `calibration.default_epsilon`, which made
+  epsilon 1 and lambda 0 the vacuous operating point. Nor do they load as 1 in
+  `scope.max_tokens` or `scope.max_chars`. Config loading fails instead.
+- `restore_exact_fields` rejects an `*_exact` sidecar that does not round to its
+  saved float, so a sidecar can no longer replace a dashboard CRC or baseline
+  metric. The dashboard checks shift-row sidecars too, and parses both study files
+  strictly: duplicate keys, `NaN` and `Infinity` give the documented 503.
+
 ## Round 45
 
 - Completion JSON from either tier is parsed strictly before validation. Duplicate

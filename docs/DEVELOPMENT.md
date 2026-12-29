@@ -58,6 +58,9 @@ Edit `configs/gateway.yaml`:
 - Choose models supporting the configured chat generation parameters:
   temperature 0, max_tokens 256 and top_p 1 by default. No model IDs/prices are
   assumed or recommended by the implementation.
+- YAML 1.1 reads `yes`, `on` and `true` as booleans. A boolean in
+  `calibration.allowed_epsilons`, `calibration.default_epsilon`, `scope.max_tokens`
+  or `scope.max_chars` fails config loading instead of becoming 1.
 
 Start:
 

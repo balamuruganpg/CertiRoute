@@ -30,7 +30,9 @@ The default published snapshots are:
 The app reloads the JSON files on each page load and verifies matching dataset,
 model, metric and pricing metadata. It does not scan experimental/draft folders
 or silently select a newer incompatible run. Missing/malformed files produce
-an explicit error, not demo numbers. `/api/results` exposes only presentation
+an explicit error, not demo numbers. Duplicate JSON keys, `NaN`/`Infinity`, and an
+`*_exact` sidecar that does not round to its saved float (CRC, baseline or shift
+row) count as malformed. `/api/results` exposes only presentation
 metrics and public provenance, with source-file hashes shown in the footer.
 
 Quality is the saved numeric-answer accuracy. Clipped regret is averaged per
