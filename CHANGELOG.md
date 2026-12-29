@@ -1,5 +1,47 @@
 # Changelog
 
+## Round 45
+
+- Completion JSON from either tier is parsed strictly before validation. Duplicate
+  object keys are rejected, including keys that differ only in case, spacing or
+  punctuation (`choices` and `Choices`), so a first-key-wins or case-insensitive
+  client cannot read a field the validator never saw in the forwarded bytes.
+  `NaN`, `Infinity`, overflowing numbers and unpaired UTF-16 surrogates are
+  rejected too, so those bodies fall back or return 502 instead of HTTP 500.
+- Tool-call and error detection ignores case, spacing and punctuation:
+  `Tool_Calls`, `tool-calls`, `functionCall` and `tool_use` keys, tool,
+  function and error finish reasons, and `Error`, `ERROR` and `errors` objects
+  all fail validation.
+- An SSE event fails if any of its `event` fields names an error, in any case
+  and whether or not a later `event` field renames it. A tool-call name in an
+  SSE comment, `id`, `retry` or unknown field fails the stream.
+- While a score-monitor hold is active (`drift_alert`,
+  `monitor_horizon_exhausted`, `monitor_unavailable`),
+  `x-certiroute-allow-downgrade: true` no longer turns a strong failure on an
+  in-scope auto request into a cheap answer. Explicit tiers are unchanged.
+
+## Online score-shift monitor (opt-in)
+
+- A `monitor` config section makes the gateway test consecutive windows of
+  in-scope auto router scores against a frozen score reference with the
+  finite-horizon DKW `score_shift` test. An alert, an exhausted horizon or an
+  unusable reference routes in-scope auto traffic strong (`drift_alert`,
+  `monitor_horizon_exhausted`, `monitor_unavailable`) and makes `/readyz`
+  return 503. Explicit tiers and out-of-scope requests are not observed.
+- `python -m eval.monitor_reference` builds an immutable, content-addressed
+  score reference bound to the calibration id and router identity. It stores
+  scores and input provenance, never prompt text, and makes no provider calls.
+- `GET /admin/monitor` and `POST /admin/monitor/reset` require
+  `CERTIROUTE_ADMIN_API_KEY`. Without it both routes return 401. The admin key
+  must differ from `CERTIROUTE_API_KEY` and from `certiroute-local`, and it is
+  not accepted on `/v1/*` routes.
+- `shift_threshold` and `can_alert` expose the detector threshold. A monitor
+  whose threshold is at least 1 could never alert and is rejected.
+- Configs without a monitor section serialize as before.
+- The exact-value helpers live in `certiroute.exact_values`, so the packaged
+  dashboard does not import the unpackaged `eval/` directory.
+  `eval.exact_values` re-exports the same objects.
+
 ## Round 44
 
 - Compare the empirical-CDF distance and DKW threshold before rounding them

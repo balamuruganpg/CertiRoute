@@ -72,7 +72,7 @@ Practical consequence: with `B = 1`, a meaningful (non-trivial) λ̂ needs rough
 
 - **Marginal, in expectation**: average regret across traffic that resembles the calibration distribution is ≤ ε. It does **not** bound the regret of any individual prompt, nor of a specific subgroup.
 - **Relative to a quality metric**: if `q` is a judge, the guarantee is about judged quality. Judge error is a stated limitation, not hidden.
-- **Conditional on exchangeability**: if live traffic drifts away from the calibration distribution, the guarantee can fail. The gateway does not sample audits or fail safe on drift (§5.6, §5.7). Offline studies can recalibrate on a fresh labeled sample. `score_shift` is a DKW score alert and not a risk certificate. Continuous production monitoring and automatic activation remain unvalidated.
+- **Conditional on exchangeability**: if live traffic drifts away from the calibration distribution, the guarantee can fail. The gateway does not sample audits (§5.6). An opt-in online score monitor can hold auto traffic on strong after a score-distribution alert (§5.7); it cannot see label drift that leaves scores unchanged. Offline studies can recalibrate on a fresh labeled sample. `score_shift` is a DKW score alert and not a risk certificate. Continuous production monitoring and automatic activation remain unvalidated.
 - **Bound to a tuple**: `(router version, cheap model id, strong model id, quality metric, ε)`. Changing any element invalidates the artifact. The gateway refuses to load a mismatched artifact.
 
 An optional high-probability variant (Learn-then-Test / Hoeffding–Bentkus style upper confidence bound, `P(R(λ̂) ≤ ε) ≥ 1 − δ`) is a **(stretch)** comparison.
@@ -149,14 +149,14 @@ The optional audit sample in that diagram is not implemented. `audit.sample_rate
 
 - **Pre-generation routing.** The route decision uses the prompt and local features. The provider validates the first upstream SSE chunk on its own, then buffers and validates the collected stream before the gateway sends downstream headers. A cheap tool call that arrives after the first text frame therefore falls back to strong. Post-generation quality cascades remain stretch work.
 - **Fail-safe direction.** Any internal failure (router error, missing/stale artifact, scope-guard doubt) routes to the **strong** model. Failure never silently makes the system *cheaper*.
-- **Provider fallback.** If the cheap attempt fails before returning a usable response or replay stream, the gateway tries strong once. A failed strong attempt can fall back to cheap only with `x-certiroute-allow-downgrade: true`. That response is tagged `degraded` and excluded from the guarantee.
+- **Provider fallback.** If the cheap attempt fails before returning a usable response or replay stream, the gateway tries strong once. A failed strong attempt can fall back to cheap only with `x-certiroute-allow-downgrade: true`. That response is tagged `degraded` and excluded from the guarantee. While a score-monitor hold is active (§5.7), in-scope auto requests do not downgrade.
 - **Interrupted streams.** If an upstream read ends in a timeout or disconnect and the buffered text stream still validates, the gateway replays it, emits an SSE error event and closes the stream. That response stays on the selected tier.
 
 ## 5. Components
 
 ### 5.1 Gateway API (MVP)
 
-- Endpoints registered in `src/certiroute/gateway/app.py`: `POST /v1/chat/completions`, `GET /v1/models` (lists `certiroute/auto`, `certiroute/strong`, and `certiroute/cheap`), `GET /healthz`, and `GET /readyz` (200 with `ready: true` when a valid artifact is loaded; otherwise 503 with `ready: false`). FastAPI also serves `GET/HEAD` on `/docs`, `/docs/oauth2-redirect` (Swagger OAuth redirect), `/redoc`, and `/openapi.json`.
+- Endpoints registered in `src/certiroute/gateway/app.py`: `POST /v1/chat/completions`, `GET /v1/models` (lists `certiroute/auto`, `certiroute/strong`, and `certiroute/cheap`), `GET /healthz`, `GET /readyz` (200 with `ready: true` when a valid artifact is loaded and any configured score monitor is observing; otherwise 503 with `ready: false`), and the admin-key routes `GET /admin/monitor` and `POST /admin/monitor/reset` (§5.7). FastAPI also serves `GET/HEAD` on `/docs`, `/docs/oauth2-redirect` (Swagger OAuth redirect), `/redoc`, and `/openapi.json`.
 - Planned, not implemented (no route is registered): `GET /metrics` (Prometheus) and `POST /admin/reload-calibration` (admin key).
 - Model aliases: `certiroute/auto` (calibrated routing), `certiroute/strong`, `certiroute/cheap` (bypass; for debugging and baselines).
 - Request headers: `x-certiroute-epsilon` (must be one of the calibrated ε values), `x-certiroute-mode: auto|strong|cheap`, `x-certiroute-allow-downgrade`.
@@ -228,7 +228,9 @@ Ground truth rarely exists in production. We make the compromise explicit:
 
 ### 5.7 Telemetry, storage and monitor (MVP → stretch)
 
-**Not implemented in the gateway.** `safety.fail_open_to` is a config field with no reader; a drift breach does not fail safe or retarget traffic. The offline detector `score_shift` (`src/certiroute/monitor/drift.py`) compares score distributions with a finite-horizon DKW bound. The gateway does not call it, and the detector is not a risk certificate. The notes below are the design, not running behavior.
+**Implemented: opt-in online score monitor.** With a `monitor` config section, the gateway (`src/certiroute/monitor/online.py`) feeds each in-scope auto score into consecutive windows and tests each full window with `score_shift` (`src/certiroute/monitor/drift.py`) against a frozen, content-addressed score reference (`src/certiroute/monitor/reference.py`) bound to the calibration id and router identity. A window alert, an exhausted horizon, or an unusable reference routes in-scope auto traffic strong (`drift_alert`, `monitor_horizon_exhausted`, `monitor_unavailable`) and makes readiness 503. An admin reset starts a new horizon. The per-horizon false-alarm bound assumes IID scores and has been checked on synthetic scores only. State is per process and in memory. The detector is not a risk certificate. Setup and limits: `docs/DEVELOPMENT.md`.
+
+**Not implemented in the gateway.** `safety.fail_open_to` is a config field with no reader. The notes below are the design, not running behavior.
 
 - Structured JSON logs (`structlog`) with a request id. **Prompt text is not stored by default**; only a hash and token counts. Full-text logging is opt-in per environment, and audit rows store text only when enabled.
 - Metrics (Prometheus): request count by tier/scope/status, escalation rate, router latency histogram, TTFT and total latency by tier, token and estimated cost counters, audit count, rolling audited regret, drift statistics.
@@ -346,7 +348,7 @@ certiroute/
 ## 12. Security, config and privacy
 
 - Upstream API keys only via environment variables / secrets; never in artifacts or logs.
-- Gateway auth: one static bearer key from `CERTIROUTE_API_KEY` (MVP). No usable default key is built in. If that variable is unset, `GET /v1/models` and `POST /v1/chat/completions` reject every bearer. The published string `certiroute-local` is rejected as `CERTIROUTE_API_KEY`. `CERTIROUTE_ALLOW_INSECURE_LOCAL_KEY=1` is an explicit local opt-in that accepts the published development key and logs a warning. Admin endpoints are planned and not registered; they would use a separate key.
+- Gateway auth: one static bearer key from `CERTIROUTE_API_KEY` (MVP). No usable default key is built in. If that variable is unset, `GET /v1/models` and `POST /v1/chat/completions` reject every bearer. The published string `certiroute-local` is rejected as `CERTIROUTE_API_KEY`. `CERTIROUTE_ALLOW_INSECURE_LOCAL_KEY=1` is an explicit local opt-in that accepts the published development key and logs a warning. The admin monitor routes use a separate bearer, `CERTIROUTE_ADMIN_API_KEY`. If it is unset or blank they reject every bearer with 401. Startup rejects an admin key equal to `CERTIROUTE_API_KEY` or to `certiroute-local`, and the admin bearer is not accepted on `/v1/*` routes.
 - Rate limiting: in-memory token bucket per key (MVP); Redis-backed (stretch).
 - Prompt text redaction by default in logs and DB; opt-in flag for development.
 - Datasets keep their original licences; WildChat/LMSYS-style real-user data may be gated; check terms before use.

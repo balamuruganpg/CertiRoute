@@ -148,7 +148,12 @@ strong, then evaluates on 100 disjoint target examples. Long-to-short regret cha
 from **20.215%** to **4.799%** after recalibration. This is abrupt length shift within
 GSM8K; continuous production monitoring and automatic activation remain unvalidated.
 
-[Replay report](results/drift-v1/REPORT.md) · [Operator procedure](docs/DRIFT.md)
+The gateway can also run this score-shift test online (opt-in `monitor` config). After
+an alert, or once the declared horizon is spent, it routes in-scope auto traffic to
+strong until an admin reset. It has been tested on synthetic scores only.
+
+[Replay report](results/drift-v1/REPORT.md) · [Operator procedure](docs/DRIFT.md) ·
+[Monitor setup](docs/DEVELOPMENT.md#online-score-shift-monitor-opt-in)
 
 ## Earlier GSM8K sensitivity study
 

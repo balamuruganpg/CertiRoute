@@ -67,6 +67,30 @@ class Settings(BaseSettings):
             return value == "1"
         return value
 
+    @field_validator("admin_api_key", mode="before")
+    @classmethod
+    def blank_admin_key_is_unset(cls, value: object) -> object:
+        secret = value.get_secret_value() if isinstance(value, SecretStr) else value
+        if isinstance(secret, str) and not secret.strip():
+            return None
+        return value
+
+    @model_validator(mode="after")
+    def separate_admin_key(self) -> Self:
+        # Admin routes can lift a drift containment, so no gateway client bearer
+        # (including the published local key) may also be the admin bearer.
+        if self.admin_api_key is None:
+            return self
+        admin = self.admin_api_key.get_secret_value()
+        if admin == INSECURE_LOCAL_API_KEY:
+            raise ValueError(
+                f"CERTIROUTE_ADMIN_API_KEY must not be the published local bearer "
+                f"{INSECURE_LOCAL_API_KEY!r}."
+            )
+        if self.api_key is not None and admin == self.api_key.get_secret_value():
+            raise ValueError("CERTIROUTE_ADMIN_API_KEY must differ from CERTIROUTE_API_KEY.")
+        return self
+
     def resolved_api_key(self) -> SecretStr | None:
         """Configured key, or the published local key only after an explicit opt-in."""
         if self.api_key is not None:
@@ -153,6 +177,15 @@ class MetricConfig(ConfigModel):
     version: str = "1"
 
 
+class MonitorConfig(ConfigModel):
+    """Opt-in online score-shift monitor. Window and horizon must be declared."""
+
+    reference: Path
+    window_size: int = Field(gt=0, strict=True)
+    horizon_windows: int = Field(gt=0, strict=True)
+    alpha: float = Field(default=0.05, gt=0, lt=1)
+
+
 class GatewayConfig(ConfigModel):
     models: ModelsConfig
     calibration: CalibrationConfig
@@ -161,6 +194,15 @@ class GatewayConfig(ConfigModel):
     router: RouterConfig = Field(default_factory=RouterConfig)
     scope: ScopeConfig = Field(default_factory=ScopeConfig)
     quality_metric: MetricConfig = Field(default_factory=MetricConfig)
+    monitor: MonitorConfig | None = None
+
+    @model_serializer(mode="wrap")
+    def serialize_gateway(self, handler: SerializerFunctionWrapHandler) -> dict[str, object]:
+        # Configs saved by earlier studies have no monitor key; keep their dumps unchanged.
+        result: dict[str, object] = handler(self)
+        if self.monitor is None:
+            result.pop("monitor", None)
+        return result
 
 
 def load_config(path: Path) -> GatewayConfig:

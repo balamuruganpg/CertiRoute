@@ -11,8 +11,10 @@ from typing import cast
 
 import httpx
 
+from certiroute import strict_json
 from certiroute.config import ProviderConfig
 from certiroute.providers.base import ChatResponse, ProviderError, ProviderStream
+from certiroute.strict_json import folded_key
 
 
 def _chat_completions_url(base_url: object) -> str:
@@ -46,6 +48,18 @@ def load_response_json(
         parse_int=parse_int,
         parse_constant=_reject_nonfinite_token,
     )
+
+
+def load_completion_json(text: str | bytes | bytearray) -> object:
+    """Parse a completion the way the validator must see it, or raise ``JSONDecodeError``.
+
+    Duplicate keys are rejected, including keys that differ only in case,
+    spacing or punctuation: the gateway forwards upstream SSE bytes, so a client
+    that keeps the first key or matches keys case-insensitively must not read a
+    field the validator never saw. Non-finite numbers and unpaired surrogates,
+    which the gateway cannot re-encode, are rejected too.
+    """
+    return strict_json.loads(text, fold_keys=True)
 
 
 def iter_sse_data_payloads(body: bytes | bytearray, *, allow_eof: bool = False) -> Iterator[bytes]:
@@ -144,10 +158,18 @@ def iter_json_objects(document: object, *, nested: bool) -> Iterator[dict[str, o
             pending.extend(item)
 
 
-_TOOL_FINISH_REASONS = frozenset({"tool_calls", "function_call"})
-_TOOL_KEYS = frozenset({"tool_calls", "function_call"})
+# Matched against folded keys and values (case, spacing and punctuation removed),
+# so ``Tool_Calls``, ``TOOL-CALLS``, ``tool_call`` and ``Function_Call`` count.
+_TOOL_MARKERS = ("toolcall", "functioncall", "tooluse")
+_ERROR_KEYS = frozenset({"error", "errors"})
+_NON_TEXT_FINISH_MARKERS = ("tool", "function", "error")
 _TEXT_FINISH_REASONS = frozenset({"stop", "length", "content_filter"})
 _MESSAGE_KEYS = frozenset({"role", "content"})
+
+
+def _names_tool_call(text: str) -> bool:
+    folded = folded_key(text)
+    return any(marker in folded for marker in _TOOL_MARKERS)
 
 
 def _contains_tool_call(value: object) -> bool:
@@ -155,10 +177,11 @@ def _contains_tool_call(value: object) -> bool:
 
     String values are not walked, so the word ``tool_calls`` inside assistant
     text is still a text completion. A choice-level field beside a clean
-    message or delta is not.
+    message or delta is not. Key spelling variants count, since some clients
+    match keys case-insensitively or by a normalized name.
     """
     if isinstance(value, dict):
-        if _TOOL_KEYS.intersection(value):
+        if any(_names_tool_call(key) for key in value):
             return True
         return any(_contains_tool_call(item) for item in value.values())
     if isinstance(value, list):
@@ -166,25 +189,36 @@ def _contains_tool_call(value: object) -> bool:
     return False
 
 
-def _comment_carries_tool_call(line: str) -> bool:
-    """True when an SSE comment line itself parses as a tool-call payload."""
-    comment = line[1:].lstrip()
-    if not comment or comment[0] not in "{[":
-        return False
-    try:
-        payload = load_response_json(comment)
-    except JSONDecodeError:
-        return False
-    return _contains_tool_call(payload)
+def _carries_error(value: object) -> bool:
+    """A non-null ``error`` field in any spelling (``Error``, ``ERROR``, ``errors``)."""
+    return isinstance(value, dict) and any(
+        folded_key(key) in _ERROR_KEYS and item is not None for key, item in value.items()
+    )
+
+
+def _metadata_carries_tool_call(line: str) -> bool:
+    """True when an SSE comment or non-data field names a tool call.
+
+    Comments, ``id``, ``event``, ``retry`` and unknown fields never carry
+    completion text, so any tool-call name there fails closed: a lenient client
+    may parse those values as JSON.
+    """
+    return _names_tool_call(line)
 
 
 def _valid_finish_reason(reason: object) -> bool:
-    return reason is None or (isinstance(reason, str) and reason not in _TOOL_FINISH_REASONS)
+    """Null or a text finish. Tool, function and error finishes fail in any spelling."""
+    if reason is None:
+        return True
+    if not isinstance(reason, str):
+        return False
+    folded = folded_key(reason)
+    return not any(marker in folded for marker in _NON_TEXT_FINISH_MARKERS)
 
 
 def _message_text(choice: object) -> bool:
     """True for an assistant text message. Tool calls are not text completions."""
-    if not isinstance(choice, dict) or choice.get("error") is not None:
+    if not isinstance(choice, dict) or _carries_error(choice):
         return False
     if not _valid_finish_reason(choice.get("finish_reason")):
         return False
@@ -198,7 +232,7 @@ def _message_text(choice: object) -> bool:
 
 def _is_completion(data: object) -> bool:
     """A non-stream completion is text content and not an error object beside it."""
-    if not isinstance(data, dict) or ("error" in data and data["error"] is not None):
+    if not isinstance(data, dict) or _carries_error(data):
         return False
     if _contains_tool_call(data):
         return False
@@ -227,7 +261,7 @@ def accepts_nonstream_completion(payload: object, content_type: str | None = Non
 
 def _is_stream_payload(payload: object, *, started: bool = False) -> bool:
     """Accept text messages and text or assistant-role deltas without errors."""
-    if not isinstance(payload, dict) or ("error" in payload and payload["error"] is not None):
+    if not isinstance(payload, dict) or _carries_error(payload):
         return False
     if _contains_tool_call(payload):
         return False
@@ -235,7 +269,7 @@ def _is_stream_payload(payload: object, *, started: bool = False) -> bool:
     if not isinstance(choices, list) or not choices:
         return False
     for choice in choices:
-        if not isinstance(choice, dict) or choice.get("error") is not None:
+        if not isinstance(choice, dict) or _carries_error(choice):
             return False
         finish_reason = choice.get("finish_reason")
         if not _valid_finish_reason(finish_reason):
@@ -301,22 +335,21 @@ def _chunk_is_completion_start(
         return False
 
     data_lines: list[str] = []
-    event_name = ""
+    error_event = False
     saw_payload = False
     open_event = False
 
     def finish() -> bool:
-        nonlocal data_lines, event_name, saw_payload, open_event
+        nonlocal data_lines, error_event, saw_payload, open_event
         open_event = False
-        if event_name.strip() == "error":
+        if error_event:
             return False
         payload_text = "\n".join(data_lines)
         data_lines = []
-        event_name = ""
         if payload_text in ("", "[DONE]"):
             return True
         try:
-            payload = load_response_json(payload_text)
+            payload = load_completion_json(payload_text)
         except JSONDecodeError:
             return False
         if not _is_stream_payload(payload, started=saw_payload):
@@ -333,16 +366,16 @@ def _chunk_is_completion_start(
                 return True
             continue
         open_event = True
-        if line.startswith(":"):
-            if _comment_carries_tool_call(line):
-                return False
-            continue
         field, _, value = line.partition(":")
-        value = value.removeprefix(" ")
-        if field == "event":
-            event_name = value
-        elif field == "data":
-            data_lines.append(value)
+        if field == "data":
+            data_lines.append(value.removeprefix(" "))
+            continue
+        if _metadata_carries_tool_call(line):
+            return False
+        # Any event field naming an error marks the event, whatever its case and
+        # whether another event field follows: clients differ on which one wins.
+        if folded_key(field) == "event" and "error" in folded_key(value):
+            error_event = True
     framed_start = saw_payload
     if open_event and not (ended_on_break and finish()):
         return False
@@ -403,7 +436,7 @@ class OpenAICompatProvider:
                 else:
                     await response.aread()
                     try:
-                        data = load_response_json(response.content)
+                        data = load_completion_json(response.content)
                     except (JSONDecodeError, UnicodeDecodeError) as exc:
                         raise ProviderError(
                             "Upstream returned an invalid chat completion."

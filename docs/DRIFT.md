@@ -1,8 +1,10 @@
 # Drift detection and recalibration
 
 Implemented components: `certiroute.monitor.drift.score_shift`, the offline replay
-`eval.drift`, existing immutable calibration tools, and strong-only gateway override.
-This is an executable replay and an operator workflow, not an autonomous production monitor.
+`eval.drift`, existing immutable calibration tools, strong-only gateway override, and an
+opt-in online score monitor in the gateway (steps 1–2 below). Recalibration and activation
+remain operator steps. The online monitor has been tested on synthetic scores only, not
+on production traffic.
 
 ## Detect → contain → recalibrate → validate → activate
 
@@ -15,8 +17,13 @@ This is an executable replay and an operator workflow, not an autonomous product
    integer counts and compares it with the threshold at high precision before reporting
    both as floats.
    This uses two DKW bands and a union bound over W windows. It is conservative with ties.
+   With a `monitor` section in the gateway config, the gateway runs this test itself on
+   consecutive windows of in-scope auto scores against a reference built by
+   `python -m eval.monitor_reference` ([setup](DEVELOPMENT.md#online-score-shift-monitor-opt-in)).
 2. On alert, serve `model: certiroute/strong` (or `x-certiroute-mode: strong`). Record the
-   alert and artifact ID. A score-distribution alert is not proof of quality degradation.
+   alert and artifact ID. A configured gateway monitor does this itself: it routes
+   in-scope auto requests strong with reason `drift_alert` and reports the alert window at
+   `GET /admin/monitor`. A score-distribution alert is not proof of quality degradation.
    Keep periodic **random labeled audits**, since score drift cannot detect every label shift.
 3. Acquire a **new, independent target audit batch** with both models while serving strong.
    Do not reuse the alarm window or choose rows based on failures. Separate acquisition
@@ -38,6 +45,8 @@ This is an executable replay and an operator workflow, not an autonomous product
    and response calibration-ID headers. There is no hot-reload/admin activation endpoint
    in this version. Preserve the old artifact/config for rollback. Start a **new, declared
    monitoring horizon**; do not extend a finite-horizon significance claim indefinitely.
+   The new artifact needs a new score reference, since a reference is bound to one
+   calibration id; the restart begins the gateway monitor's new horizon.
 
 ## Reproducible abrupt-shift replay
 
