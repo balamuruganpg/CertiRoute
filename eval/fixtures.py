@@ -6,11 +6,10 @@ from datetime import date
 from pathlib import Path
 from typing import Literal, Self
 
-import yaml
 from pydantic import Field, model_validator
 
 from certiroute.calibration.artifact import CalibrationRow
-from certiroute.config import ConfigModel, GatewayConfig
+from certiroute.config import ConfigModel, GatewayConfig, load_yaml
 from certiroute.provenance import overlaps, prompt_signature
 from certiroute.router.scope import in_calibrated_scope, with_generation_defaults
 from eval.token_pricing import recorded_rate, token_dollars
@@ -83,7 +82,7 @@ class Pricing(ConfigModel):
 
 
 def read_pricing(path: Path, config: GatewayConfig) -> Pricing:
-    pricing = Pricing.model_validate(yaml.safe_load(path.read_text(encoding="utf-8")))
+    pricing = Pricing.model_validate(load_yaml(path.read_text(encoding="utf-8")))
     if set(pricing.models) != {config.models.cheap.model, config.models.strong.model}:
         raise ValueError("Pricing model IDs do not match config.")
     return pricing

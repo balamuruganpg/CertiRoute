@@ -1,7 +1,8 @@
 """Environment secrets and validated YAML configuration; no network side effects."""
 
+import re
 from pathlib import Path
-from typing import Annotated, Literal, Self
+from typing import IO, Annotated, Any, Literal, Self
 
 import yaml
 from pydantic import (
@@ -12,6 +13,7 @@ from pydantic import (
     HttpUrl,
     SecretStr,
     SerializerFunctionWrapHandler,
+    Strict,
     field_validator,
     model_serializer,
     model_validator,
@@ -113,8 +115,10 @@ def _reject_boolean(value: object) -> object:
     return value
 
 
-NumberNotBool = Annotated[float, BeforeValidator(_reject_boolean)]
-IntegerNotBool = Annotated[int, BeforeValidator(_reject_boolean)]
+# Strict: a quoted YAML string such as "0.02" is not a number either. Ints still
+# load as floats; floats do not load as ints.
+NumberNotBool = Annotated[float, BeforeValidator(_reject_boolean), Strict()]
+IntegerNotBool = Annotated[int, BeforeValidator(_reject_boolean), Strict()]
 
 
 class ProviderConfig(ConfigModel):
@@ -159,7 +163,7 @@ class SafetyConfig(ConfigModel):
 class RouterConfig(ConfigModel):
     kind: Literal["length_v1", "logistic_surface_v1"] = "logistic_surface_v1"
     artifact: Path = Path("artifacts/router.json")
-    length_scale: float = Field(default=1000, gt=0)
+    length_scale: NumberNotBool = Field(default=1000, gt=0)
     signature_prefix: str = ""
 
     @model_validator(mode="after")
@@ -218,7 +222,81 @@ class GatewayConfig(ConfigModel):
         return result
 
 
+class StrictYAMLError(yaml.constructor.ConstructorError, ValueError):
+    """YAML that safe_load would read as something other than what it shows."""
+
+
+_DECIMAL_INTEGER = re.compile(r"[-+]?(?:0|[1-9][0-9]*)")
+
+
+class _StrictLoader(yaml.SafeLoader):
+    """Safe YAML with decimal-only numbers and unique mapping keys.
+
+    YAML 1.1 reads `010` as octal 8, `0x10` as 16, `0b10` as 2, `1_0` as 10 and
+    `1:30` as 90, and a repeated key silently replaces the earlier value. Each
+    of these fails instead.
+    """
+
+    def construct_mapping(self, node: yaml.MappingNode, deep: bool = False) -> dict[Any, Any]:
+        self.flatten_mapping(node)
+        seen: set[object] = set()
+        for key_node, _ in node.value:
+            key = self.construct_object(key_node, deep=deep)
+            try:
+                duplicate = key in seen
+                seen.add(key)
+            except TypeError:
+                continue  # The base constructor reports unhashable keys.
+            if duplicate:
+                raise StrictYAMLError(
+                    "while constructing a mapping",
+                    node.start_mark,
+                    f"found duplicate key {key!r}",
+                    key_node.start_mark,
+                )
+        return super().construct_mapping(node, deep=deep)
+
+
+def _construct_decimal_int(loader: yaml.SafeLoader, node: yaml.ScalarNode) -> int:
+    text = loader.construct_scalar(node)
+    if not _DECIMAL_INTEGER.fullmatch(text):
+        raise StrictYAMLError(
+            None,
+            None,
+            f"integer {text!r} must be plain decimal (no leading zeros, hex, octal, "
+            "binary, underscores or base 60 colons)",
+            node.start_mark,
+        )
+    return int(text)
+
+
+def _construct_decimal_float(loader: yaml.SafeLoader, node: yaml.ScalarNode) -> float:
+    text = loader.construct_scalar(node)
+    if "_" in text or ":" in text:
+        raise StrictYAMLError(
+            None,
+            None,
+            f"number {text!r} must not use underscores or base 60 colons",
+            node.start_mark,
+        )
+    value: float = loader.construct_yaml_float(node)
+    return value
+
+
+_StrictLoader.add_constructor("tag:yaml.org,2002:int", _construct_decimal_int)
+_StrictLoader.add_constructor("tag:yaml.org,2002:float", _construct_decimal_float)
+
+
+def load_yaml(source: str | bytes | IO[str]) -> Any:
+    """`yaml.safe_load` that fails on silently reinterpreted numbers and duplicate keys.
+
+    Errors are `StrictYAMLError`, a `ValueError`, so CLIs that sanitize
+    validation failures handle them the same way.
+    """
+    return yaml.load(source, Loader=_StrictLoader)  # A SafeLoader subclass: no object tags.
+
+
 def load_config(path: Path) -> GatewayConfig:
     """Reject missing/malformed config rather than silently changing policy."""
     with path.open(encoding="utf-8") as source:
-        return GatewayConfig.model_validate(yaml.safe_load(source))
+        return GatewayConfig.model_validate(load_yaml(source))

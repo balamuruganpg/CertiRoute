@@ -1,5 +1,23 @@
 # Changelog
 
+## Round 47
+
+- Gateway config YAML and fixture pricing YAML load with a strict safe loader.
+  Integers must be plain decimal: YAML 1.1 read `010` as octal 8, `0x10` as 16,
+  `0b10` as 2, `1_0` as 10 and `1:30` as 90, which moved `scope.max_chars`,
+  `scope.max_tokens`, `router.length_scale`, `monitor.window_size` and pricing
+  rates without an error. Floats may not use underscores or base 60 colons. A
+  repeated mapping key fails instead of replacing the earlier value, so a second
+  `default_epsilon` or `input_per_million` no longer wins. These errors are
+  `StrictYAMLError`, a `ValueError`. Every shipped YAML file loads unchanged.
+- `calibration.allowed_epsilons`, `calibration.default_epsilon`,
+  `router.length_scale`, `scope.max_chars` and `scope.max_tokens` are strict.
+  A quoted `"0.02"` no longer loads as an epsilon, and `max_tokens: 256.0` no
+  longer loads as 256. Ints still load as floats.
+- `Budget` holds a thread lock across the cap check and the journal append in
+  `reserve`, and across `settle`, appends and totals. Twenty threads reserving
+  $0.20 against the $2.50 cap charged $4.00 before; now 12 succeed ($2.40).
+
 ## Round 46
 
 - The live budget journal no longer quarantines a complete record. Only an

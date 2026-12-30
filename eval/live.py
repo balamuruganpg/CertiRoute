@@ -7,6 +7,7 @@ import math
 import os
 import re
 import sys
+import threading
 import time
 import uuid
 from codecs import BOM_UTF8, utf_8_decode
@@ -1001,10 +1002,13 @@ class Budget:
     still held the id. On replay, skip objects with missing or invalid
     event kinds, ids, or amounts, and settlements without a prior reserve.
     The command takes a process lock. One study on a single event loop owns
-    the ledger, including any overlapping requests.
+    the ledger, including any overlapping requests. Reserve, settle, journal
+    appends and totals also hold a thread lock, so threads that share one
+    budget cannot pass the cap between the check and the append.
     """
 
     def __init__(self, path: Path, limit: float, run_limit: float | None = None) -> None:
+        self._lock = threading.RLock()
         if not math.isfinite(limit) or not 0 < limit <= 2.5:
             raise ValueError(
                 "API budget must be positive and at most $2.50 (retain $0.49 for fees)"
@@ -1118,7 +1122,8 @@ class Budget:
 
     @property
     def charged(self) -> float:
-        return total_as_float(self._exact_entries.values())
+        with self._lock:
+            return total_as_float(self._exact_entries.values())
 
     def recorded_charge(self, ident: str) -> float:
         """Return the journal charge with its exact decimal token attached."""
@@ -1127,9 +1132,10 @@ class Budget:
     def can_afford(self, usd: float, limit: float) -> bool:
         """Check additional recorded dollars against the exact journal total."""
         amount = _journal_usd(usd)
-        return amount is not None and not exceeds_cap(
-            chain(self._exact_entries.values(), (amount,)), limit
-        )
+        with self._lock:
+            return amount is not None and not exceeds_cap(
+                chain(self._exact_entries.values(), (amount,)), limit
+            )
 
     def _run_charges(self) -> Iterator[DecimalAmount]:
         for ident, charge in self._exact_entries.items():
@@ -1139,7 +1145,8 @@ class Budget:
     @property
     def run_charged(self) -> float:
         """Charges and active holds for entries opened by this budget instance."""
-        return total_as_float(self._run_charges())
+        with self._lock:
+            return total_as_float(self._run_charges())
 
     def append(self, event: dict[str, Any]) -> None:
         self._append_line(json.dumps(event, allow_nan=False))
@@ -1151,18 +1158,23 @@ class Budget:
         self._append_line(f'{fields[:-1]}, "usd": {token}}}')
 
     def _append_line(self, line: str) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        row = (line + "\n").encode("utf-8")
-        with self.path.open("ab+") as stream:
-            if stream.tell():
-                stream.seek(-1, os.SEEK_END)
-                if stream.read(1) not in (b"\n", b"\r"):
-                    row = b"\n" + row
-            stream.write(row)
-            stream.flush()
-            os.fsync(stream.fileno())
+        with self._lock:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            row = (line + "\n").encode("utf-8")
+            with self.path.open("ab+") as stream:
+                if stream.tell():
+                    stream.seek(-1, os.SEEK_END)
+                    if stream.read(1) not in (b"\n", b"\r"):
+                        row = b"\n" + row
+                stream.write(row)
+                stream.flush()
+                os.fsync(stream.fileno())
 
     def reserve(self, usd: float, metadata: dict[str, Any]) -> str:
+        with self._lock:
+            return self._reserve(usd, metadata)
+
+    def _reserve(self, usd: float, metadata: dict[str, Any]) -> str:
         if self.halted:
             raise ValueError("Live budget halted after an unexpected provider charge")
         amount = _journal_usd(usd)
@@ -1185,6 +1197,10 @@ class Budget:
         return ident
 
     def settle(self, ident: str, usd: float, metadata: dict[str, Any]) -> None:
+        with self._lock:
+            self._settle(ident, usd, metadata)
+
+    def _settle(self, ident: str, usd: float, metadata: dict[str, Any]) -> None:
         amount = _journal_usd(usd)
         if ident not in self.entries or ident in self.settled or amount is None:
             raise ValueError("Invalid settlement")
