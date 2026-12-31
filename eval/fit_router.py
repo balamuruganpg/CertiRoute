@@ -110,17 +110,21 @@ def main() -> None:
         ),
     )
     args = parser.parse_args()
-    config = load_config(args.config)
-    raw = args.input.read_bytes()
-    dataset = PairedDataset.model_validate_json(raw)
-    if (
-        dataset.models != model_identity(config)
-        or dataset.quality_metric != config.quality_metric
-        or dataset.scope != config.scope
-    ):
-        parser.error("Training dataset model/metric/scope mismatch.")
-    weights = fit_router(dataset.rows, config, hashlib.sha256(raw).hexdigest(), args.seed)
-    save_weights(weights, args.out)
+    try:
+        config = load_config(args.config)
+        raw = args.input.read_bytes()
+        dataset = PairedDataset.model_validate_json(raw)
+        if (
+            dataset.models != model_identity(config)
+            or dataset.quality_metric != config.quality_metric
+            or dataset.scope != config.scope
+        ):
+            parser.error("Training dataset model/metric/scope mismatch.")
+        weights = fit_router(dataset.rows, config, hashlib.sha256(raw).hexdigest(), args.seed)
+        save_weights(weights, args.out)
+    except (OSError, ValueError) as exc:
+        # Validation details can contain prompt text: do not echo them to logs.
+        parser.exit(2, f"Router fit failed ({type(exc).__name__}); check inputs and output path.\n")
     print(f"Saved learned router {weights.sha256} to {args.out}")
 
 

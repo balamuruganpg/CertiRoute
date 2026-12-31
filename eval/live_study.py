@@ -23,6 +23,7 @@ import httpx
 from dotenv import dotenv_values
 from pydantic import SecretStr
 
+from certiroute import strict_json
 from certiroute.calibration.artifact import (
     CalibrationRow,
     DataProvenance,
@@ -71,11 +72,17 @@ class AcquisitionError(ValueError):
         )
 
 
+def _number(value: object) -> bool:
+    """A finite JSON number; JSON ``true`` is not the number 1."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
 def validate_spec(spec: dict[str, Any]) -> None:
     if spec["strong"]["model"] != "grok-4.20-0309-non-reasoning":
         raise ValueError("The budgeted study requires the fixed xAI non-reasoning model")
     if (
-        not 0 < spec["budget_usd"] <= 2.50
+        not _number(spec["budget_usd"])
+        or not 0 < spec["budget_usd"] <= 2.50
         or spec["total_authorized_usd"] != 2.99
         or spec["fee_reserve_usd"] != 0.49
     ):
@@ -84,16 +91,20 @@ def validate_spec(spec: dict[str, Any]) -> None:
         type(spec["pilot_requests"]) is not int
         or not 10 <= spec["pilot_requests"] <= 20
         or spec["pilot_requests"] % 2
+        or not _number(spec["pilot_budget_usd"])
         or not 0 < spec["pilot_budget_usd"] <= 0.10
     ):
         raise ValueError("Pilot requires 10-20 even calls and at most $0.10")
-    if not all(
-        isinstance(spec[k], int) and spec[k] >= 20 for k in ("train", "calibration", "test")
-    ):
+    if not all(type(spec[k]) is int and spec[k] >= 20 for k in ("train", "calibration", "test")):
         raise ValueError("Need at least 20 prompts in each disjoint split")
-    if not 0 < spec["epsilon"] <= 1 or not 1 <= spec["max_tokens"] <= 1024:
+    if (
+        not _number(spec["epsilon"])
+        or not 0 < spec["epsilon"] <= 1
+        or type(spec["max_tokens"]) is not int
+        or not 1 <= spec["max_tokens"] <= 1024
+    ):
         raise ValueError("Invalid risk or output bound")
-    if not math.isfinite(spec["interval_seconds"]) or spec["interval_seconds"] < 0:
+    if not _number(spec["interval_seconds"]) or spec["interval_seconds"] < 0:
         raise ValueError("Invalid pacing")
     for tier, host, path in (
         ("cheap", "api.groq.com", "/openai/v1"),
@@ -112,7 +123,7 @@ def validate_spec(spec: dict[str, Any]) -> None:
             raise ValueError("Unexpected provider endpoint")
         for kind in ("input", "output", "cached_input"):
             value = spec[tier][kind]
-            if not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+            if not _number(value) or value <= 0:
                 raise ValueError(
                     f"Confirmed finite positive {tier} {kind} prices required (USD/M tokens)"
                 )
@@ -603,8 +614,12 @@ def main() -> None:
         parser.error("--interval-seconds must be finite and nonnegative")
     if args.resume and (args.mode != "full" or not args.out.is_dir()):
         parser.error("--resume requires --mode full and the original existing --out folder")
-    spec = json.loads(args.config.read_bytes())
     try:
+        # Strict: duplicate keys, NaN/Infinity and a UTF-8 BOM are rejected.
+        loaded = strict_json.loads(args.config.read_bytes())
+        if not isinstance(loaded, dict):
+            raise ValueError("Study config must be a JSON object")
+        spec: dict[str, Any] = loaded
         validate_spec(spec)
     except ValueError as exc:
         parser.error(str(exc))

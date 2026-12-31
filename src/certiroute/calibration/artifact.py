@@ -164,6 +164,12 @@ def build_artifact(
         if all(loss == 0 for _, loss in group)
     }
     now = datetime.now(UTC)
+    if provenance.collected_at > now:
+        raise ValueError("Paired outputs cannot be collected after calibration.")
+    try:
+        expires_at = now + timedelta(days=valid_days)
+    except OverflowError:
+        raise ValueError("Validity window is out of the representable date range.") from None
     fields: dict[str, object] = {
         "schema_version": 2,
         "method": "crc",
@@ -181,7 +187,7 @@ def build_artifact(
         "scope": config.scope.model_dump(mode="json"),
         "data": provenance.model_dump(mode="json"),
         "created_at": now.isoformat().replace("+00:00", "Z"),
-        "expires_at": (now + timedelta(days=valid_days)).isoformat().replace("+00:00", "Z"),
+        "expires_at": expires_at.isoformat().replace("+00:00", "Z"),
     }
     fields["calibration_id"] = "cal_" + content_hash(fields)
     return CalibrationArtifact.model_validate(fields)

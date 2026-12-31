@@ -1,5 +1,74 @@
 # Changelog
 
+## Round 51
+
+- The dashboard rejects malformed provenance and grid fields with 503 instead
+  of serving them. `study.repeats: true` showed 5 draws, `"1000"` showed
+  `"10001000100010001000"` and `-1` showed -5. Any object with a length (a
+  string, a short list) became the example count. A boolean `pricing.as_of` or
+  shift `calibration_size` / `test_size` / `repeats` was served as JSON `true`.
+  `non_rejections` and `cell_count` accepted `true`, `"3"`, `1.5` and negatives.
+  A repeated epsilon or calibration size passed the completeness check and was
+  listed twice in the selector.
+- Counts and sizes must be JSON integers: repeats, sizes and `cell_count` at
+  least 1, `non_rejections` at least 0 and at most `cell_count`. Selected source
+  indices must be unique non-negative integers. The pricing date must be a real
+  `YYYY-MM-DD` date. Epsilons must be unique numbers in (0, 1], and calibration
+  sizes unique positive integers. Shift study sizes are checked when present.
+
+## Round 50
+
+- The live-study JSON spec rejects booleans and duplicate keys. `"budget_usd":
+  true` planned a $1.00 ceiling, `"epsilon": true` built the gateway at
+  epsilon 1, `"max_tokens": true` bounded output at 1 token, and a JSON `true`
+  token price read as $1/M. A repeated `"epsilon"` kept the last value. Budgets,
+  epsilon, pacing and prices must be finite JSON numbers. `max_tokens` and the
+  split sizes must be JSON integers. The spec loads with `strict_json`, which
+  also rejects NaN, a UTF-8 BOM and non-object documents. Malformed JSON now
+  exits 2 with the parser error instead of a traceback.
+- `build_artifact` refuses paired outputs whose `collected_at` is after the
+  artifact's `created_at`. Before, a future collection time was hashed into the
+  artifact. An unrepresentable `--valid-days` (for example `999999999`) now
+  raises `ValueError`, so `eval.calibrate` exits 2 with its usual short message
+  instead of an `OverflowError` traceback.
+- `eval.fit_router` exits 2 with `Router fit failed (<error type>)` on a missing
+  or malformed config or input, or an unwritable output, the same way
+  `eval.calibrate` does. It used to print a traceback, and Pydantic tracebacks can
+  contain prompt text.
+
+## Round 49
+
+- The dashboard rejects malformed result metrics with 503 instead of serving
+  them. A non-string model identity raised `AttributeError` (HTTP 500). JSON
+  `true` quality, regret, cost, savings or exceedance fraction read as 1.0
+  (`true` cheap quality showed as perfect), and quoted numbers were parsed;
+  metrics must now be JSON numbers. Cost must be non-negative and savings at
+  most 1, since savings is 1 minus routed cost over strong cost. Negative
+  savings stay legal: routing can cost more than strong-only when the cheap
+  tier is priced higher.
+- A passed-through upstream 429 keeps one plain delta-seconds `Retry-After`
+  (normalized, for example ` 007 ` becomes `7`) so clients can back off. HTTP
+  dates, fractions, signs, non-ASCII digits, values over 10 digits and repeated
+  headers are dropped. Other upstream headers and bodies stay sanitized, and
+  non-429 errors never carry the header.
+- The live-study meter accepts the in-scope `max_tokens: 256.0` the gateway
+  forwards; it refused every such request. It also rejects JSON `true`, which
+  was reserved as a bound of 1 token.
+
+## Round 48
+
+- Study YAML for `eval.sensitivity`, `eval.shift` and `eval.repeated` loads with
+  the strict loader used for gateway config. YAML 1.1 read `calibration_size: 010`
+  as 8, and pydantic turned `test_size: yes` into 1 and `fixed_threshold: yes`
+  into 1.0, so a sweep declared at 264 test rows could run at 1 and the
+  documented 0.5 fixed threshold could become always-strong. Study integers and
+  numbers now reject booleans, quoted strings and non-decimal integers, integer
+  fields reject floats such as `264.0`, and a repeated key fails. The shipped
+  study files load unchanged.
+- The dashboard requires the sensitivity study's `test_size` to be a positive
+  JSON integer. `true` divided every cost by one and served HTTP 200 with costs
+  264 times too high; it now returns 503 like other malformed results.
+
 ## Round 47
 
 - Gateway config YAML and fixture pricing YAML load with a strict safe loader.

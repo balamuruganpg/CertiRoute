@@ -380,6 +380,8 @@ def create_app(
                 result = await providers[decision.tier].chat(payload)
         except ProviderError as exc:
             response = error_response(exc.status_code, str(exc), "upstream_error")
+            if exc.status_code == 429 and exc.retry_after is not None:
+                response.headers["Retry-After"] = exc.retry_after
             response.headers.update(routing_headers(decision, request_id))
             return response
 

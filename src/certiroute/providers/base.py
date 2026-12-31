@@ -6,9 +6,13 @@ from typing import Protocol
 
 
 class ProviderError(Exception):
-    def __init__(self, message: str, status_code: int = 502) -> None:
+    def __init__(
+        self, message: str, status_code: int = 502, retry_after: str | None = None
+    ) -> None:
         super().__init__(message)
         self.status_code = status_code
+        # Delta-seconds from an upstream 429, already validated; never raw header text.
+        self.retry_after = retry_after
 
 
 @dataclass

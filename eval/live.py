@@ -1257,7 +1257,11 @@ class MeteredTransport(httpx.AsyncBaseTransport):
         if body.get("model") != spec["model"] or body.get("stream"):
             raise ValueError("Unmetered model or streaming request forbidden")
         maximum = body.get("max_tokens")
-        if not isinstance(maximum, int) or not 0 < maximum <= 1024:
+        # The gateway keeps an in-scope `256.0 == 256` and forwards the float as sent.
+        # JSON `true` is an int subclass, not a token bound.
+        if type(maximum) is float and maximum.is_integer():
+            maximum = int(maximum)
+        if type(maximum) is not int or not 0 < maximum <= 1024:
             raise ValueError("Bounded max_tokens required")
         if host == "api.x.ai":
             if body["model"] != "grok-4.20-0309-non-reasoning":

@@ -10,11 +10,10 @@ from pathlib import Path
 from statistics import mean, median
 from typing import Any
 
-import yaml
 from pydantic import Field
 
 from certiroute.calibration.crc import crc_lambda
-from certiroute.config import ConfigModel, load_config
+from certiroute.config import ConfigModel, IntegerNotBool, NumberNotBool, load_config, load_yaml
 from certiroute.provenance import content_hash
 from certiroute.router.features import extract_features
 from certiroute.router.predictor import LearnedPredictor, save_weights
@@ -35,11 +34,11 @@ from eval.repeated import METRIC_FIELDS, ScoredRow, mean_interval, policy_metric
 
 
 class ShiftConfig(ConfigModel):
-    seed: int = Field(default=42, ge=0)
-    repeats: int = Field(default=1000, ge=2)
-    calibration_size: int = Field(default=100, gt=0)
-    test_size: int = Field(default=100, gt=0)
-    confidence: float = Field(default=0.95, gt=0, lt=1)
+    seed: IntegerNotBool = Field(default=42, ge=0)
+    repeats: IntegerNotBool = Field(default=1000, ge=2)
+    calibration_size: IntegerNotBool = Field(default=100, gt=0)
+    test_size: IntegerNotBool = Field(default=100, gt=0)
+    confidence: NumberNotBool = Field(default=0.95, gt=0, lt=1)
 
 
 def question_length(request: dict[str, object], prefix: str) -> int:
@@ -420,7 +419,7 @@ def main() -> None:
     parser.add_argument("--study", type=Path, default=Path("configs/study.shift.yaml"))
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
-    study = ShiftConfig.model_validate(yaml.safe_load(args.study.read_text(encoding="utf-8")))
+    study = ShiftConfig.model_validate(load_yaml(args.study.read_text(encoding="utf-8")))
     run(args.input, args.config, args.pricing, args.out, study)
 
 

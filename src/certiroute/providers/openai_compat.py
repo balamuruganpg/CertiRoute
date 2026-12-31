@@ -382,6 +382,18 @@ def _chunk_is_completion_start(
     return saw_payload if allow_eof_dispatch else framed_start
 
 
+def _retry_after(response: httpx.Response) -> str | None:
+    # Keep only one plain delta-seconds value so a client can back off; dates,
+    # repeated headers and any other upstream text are dropped, never echoed.
+    values = response.headers.get_list("retry-after")
+    if len(values) != 1:
+        return None
+    value = values[0].strip(" \t")
+    if not (value.isascii() and value.isdigit() and len(value) <= 10):
+        return None
+    return str(int(value))
+
+
 class OpenAICompatProvider:
     def __init__(
         self, config: ProviderConfig, client: httpx.AsyncClient, api_key: str | None = None
@@ -418,6 +430,7 @@ class OpenAICompatProvider:
                     raise ProviderError(
                         f"Upstream returned HTTP {status}.",
                         status_code=status if status in (400, 422, 429) else 502,
+                        retry_after=_retry_after(response) if status == 429 else None,
                     )
                 if request.get("stream"):
                     if not _is_event_stream(response.headers.get("content-type")):

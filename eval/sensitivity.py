@@ -13,11 +13,17 @@ from pathlib import Path
 from statistics import mean, variance
 from typing import Any, Self
 
-import yaml
 from pydantic import Field, model_validator
 
 from certiroute.calibration.crc import crc_lambda
-from certiroute.config import ConfigModel, GatewayConfig, load_config
+from certiroute.config import (
+    ConfigModel,
+    GatewayConfig,
+    IntegerNotBool,
+    NumberNotBool,
+    load_config,
+    load_yaml,
+)
 from certiroute.provenance import content_hash
 from certiroute.router.features import extract_features
 from certiroute.router.predictor import LearnedPredictor, save_weights
@@ -59,12 +65,12 @@ DRAW_COLUMNS = [
 
 
 class SensitivityConfig(ConfigModel):
-    training_seeds: list[int] = Field(default_factory=lambda: [17, 42, 73, 101, 137])
-    ranking_seeds: list[int] = Field(default_factory=lambda: [0, 1, 2, 3, 4])
-    calibration_sizes: list[int] = Field(default_factory=lambda: [50, 100, 200, 500])
-    test_size: int = Field(default=264, gt=0)
-    repeats: int = Field(default=1000, ge=2)
-    confidence: float = Field(default=0.95, gt=0, lt=1)
+    training_seeds: list[IntegerNotBool] = Field(default_factory=lambda: [17, 42, 73, 101, 137])
+    ranking_seeds: list[IntegerNotBool] = Field(default_factory=lambda: [0, 1, 2, 3, 4])
+    calibration_sizes: list[IntegerNotBool] = Field(default_factory=lambda: [50, 100, 200, 500])
+    test_size: IntegerNotBool = Field(default=264, gt=0)
+    repeats: IntegerNotBool = Field(default=1000, ge=2)
+    confidence: NumberNotBool = Field(default=0.95, gt=0, lt=1)
 
     @model_validator(mode="after")
     def validate_grid(self) -> Self:
@@ -666,7 +672,7 @@ def main() -> None:
     parser.add_argument("--study", type=Path, default=Path("configs/study.sensitivity.yaml"))
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
-    study = SensitivityConfig.model_validate(yaml.safe_load(args.study.read_text(encoding="utf-8")))
+    study = SensitivityConfig.model_validate(load_yaml(args.study.read_text(encoding="utf-8")))
     run(args.input, args.config, args.pricing, args.out, study)
 
 

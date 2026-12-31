@@ -19,7 +19,14 @@ from pydantic import Field, model_validator
 
 from certiroute.calibration.artifact import DataProvenance, build_artifact, save_artifact
 from certiroute.calibration.crc import certified_lambda
-from certiroute.config import ConfigModel, GatewayConfig, load_config
+from certiroute.config import (
+    ConfigModel,
+    GatewayConfig,
+    IntegerNotBool,
+    NumberNotBool,
+    load_config,
+    load_yaml,
+)
 from certiroute.provenance import content_hash
 from certiroute.router.features import extract_features
 from certiroute.router.policy import certification
@@ -44,12 +51,14 @@ METRIC_FIELDS = ("regret", "quality", "cost_usd", "savings_vs_strong", "strong_f
 
 
 class StudyConfig(ConfigModel):
-    repeats: int = Field(default=1000, ge=2)
-    seed: int = Field(default=42, ge=0)
-    calibration_size: int | None = Field(default=None, gt=0)
-    fixed_threshold: float = Field(default=0.5, ge=0, le=1)
-    random_probabilities: list[float] = Field(default_factory=lambda: [0.1, 0.25, 0.5, 0.75, 0.9])
-    confidence: float = Field(default=0.95, gt=0, lt=1)
+    repeats: IntegerNotBool = Field(default=1000, ge=2)
+    seed: IntegerNotBool = Field(default=42, ge=0)
+    calibration_size: IntegerNotBool | None = Field(default=None, gt=0)
+    fixed_threshold: NumberNotBool = Field(default=0.5, ge=0, le=1)
+    random_probabilities: list[NumberNotBool] = Field(
+        default_factory=lambda: [0.1, 0.25, 0.5, 0.75, 0.9]
+    )
+    confidence: NumberNotBool = Field(default=0.95, gt=0, lt=1)
 
     @model_validator(mode="after")
     def check_probabilities(self) -> "StudyConfig":
@@ -704,7 +713,7 @@ def main() -> None:
     parser.add_argument("--study", type=Path, default=Path("configs/study.gsm8k.yaml"))
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
-    study = StudyConfig.model_validate(yaml.safe_load(args.study.read_text(encoding="utf-8")))
+    study = StudyConfig.model_validate(load_yaml(args.study.read_text(encoding="utf-8")))
     run(args.input, args.config, args.pricing, args.out, study)
 
 
