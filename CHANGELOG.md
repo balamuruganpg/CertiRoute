@@ -1,5 +1,25 @@
 # Changelog
 
+## Round 52
+
+- The gateway's learned router weights, calibration artifact and monitor score
+  reference are parsed with `strict_json`, so a repeated key fails instead of
+  keeping its last value. A file with `"0.02": 0.5, "0.02": 0.0` under the id
+  of the second value served lambda 0.0 (every in-scope auto request cheap) while
+  a first-key reader saw 0.5. A repeated `intercept` or `scores` did the same.
+- Their numbers must be JSON numbers, and counts and schema versions JSON
+  integers. A `false` threshold loaded as lambda 0.0 once the id was recomputed.
+  `true` weights, means, scales and reference scores loaded as 1.0. A quoted
+  threshold, weight or score, `B: true`, `n: 120.0`, `schema_version: 2.0`,
+  `iterations: 1500.0` and `seed: true` loaded under the unchanged id, because
+  each hash covers the coerced values. A rejected file fails closed as before:
+  `calibration_unavailable` or `monitor_unavailable`, with `/readyz` at 503.
+- `eval.calibrate`, `eval.fit_router` and `eval.monitor_reference` parse their
+  inputs with `strict_json`. A row with `"q_cheap": 0.0, "q_cheap": 1.0` was
+  calibrated as a cheap success, and a second `requests` array replaced the
+  first. Qualities must be JSON numbers: `true` and `"0.0"` exit 2. Truncated
+  input now reports `JSONDecodeError` instead of `ValidationError`.
+
 ## Round 51
 
 - The dashboard rejects malformed provenance and grid fields with 503 instead

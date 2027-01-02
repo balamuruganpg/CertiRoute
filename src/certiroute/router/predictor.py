@@ -6,7 +6,16 @@ from typing import Literal, Protocol, Self
 
 from pydantic import Field, SerializerFunctionWrapHandler, model_serializer, model_validator
 
-from certiroute.config import ConfigModel, GatewayConfig, MetricConfig, RouterConfig, ScopeConfig
+from certiroute import strict_json
+from certiroute.config import (
+    ConfigModel,
+    GatewayConfig,
+    IntegerNotBool,
+    MetricConfig,
+    NumberNotBool,
+    RouterConfig,
+    ScopeConfig,
+)
 from certiroute.provenance import content_hash, model_identity, overlaps, prompt_signature
 from certiroute.router.features import FEATURE_NAMES
 
@@ -30,16 +39,18 @@ class LearnedWeights(ConfigModel):
     version: Literal["logistic_surface_v1"] = "logistic_surface_v1"
     sha256: str
     feature_names: tuple[str, ...] = FEATURE_NAMES
-    coefficients: tuple[float, ...]
-    intercept: float
-    means: tuple[float, ...]
-    scales: tuple[float, ...]
+    # Strict numbers: the hash covers validated values, so a coerced `true` or "1.0"
+    # would load from different bytes (or, for seed, under the unchanged hash).
+    coefficients: tuple[NumberNotBool, ...]
+    intercept: NumberNotBool
+    means: tuple[NumberNotBool, ...]
+    scales: tuple[NumberNotBool, ...]
     training_signatures: tuple[tuple[str, ...], ...]
     training_data_sha256: str
-    seed: int
-    iterations: int = Field(gt=0)
-    learning_rate: float = Field(gt=0)
-    l2: float = Field(ge=0)
+    seed: IntegerNotBool
+    iterations: IntegerNotBool = Field(gt=0)
+    learning_rate: NumberNotBool = Field(gt=0)
+    l2: NumberNotBool = Field(ge=0)
     models: dict[str, str]
     quality_metric: MetricConfig
     scope: ScopeConfig
@@ -123,7 +134,8 @@ class LengthPredictor:
 def load_predictor(config: GatewayConfig) -> Predictor:
     if config.router.kind == "length_v1":
         return LengthPredictor(config.router)
-    weights = LearnedWeights.model_validate_json(config.router.artifact.read_bytes())
+    # strict_json: a repeated key (a second "intercept") fails instead of last-wins.
+    weights = LearnedWeights.model_validate(strict_json.loads(config.router.artifact.read_bytes()))
     if (
         weights.models != model_identity(config)
         or weights.scope != config.scope

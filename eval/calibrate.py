@@ -6,6 +6,7 @@ from pathlib import Path
 
 from pydantic import AwareDatetime, Field
 
+from certiroute import strict_json
 from certiroute.calibration.artifact import (
     CalibrationRow,
     DataProvenance,
@@ -35,7 +36,8 @@ def main() -> None:
     try:
         config = load_config(args.config)
         raw = args.input.read_bytes()
-        dataset = PairedDataset.model_validate_json(raw)
+        # strict_json: a repeated key (a second "q_cheap") fails instead of last-wins.
+        dataset = PairedDataset.model_validate(strict_json.loads(raw))
         if (
             dataset.models != model_identity(config)
             or dataset.quality_metric != config.quality_metric

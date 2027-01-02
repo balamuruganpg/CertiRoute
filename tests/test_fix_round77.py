@@ -217,8 +217,9 @@ def test_calibrate_cli_honest_validity_still_saves(tmp_path: Path, monkeypatch) 
     ("content", "name"),
     [
         (None, "FileNotFoundError"),
-        (b"{", "ValidationError"),
-        (b'{"rows": "secret prompt"', "ValidationError"),
+        # Round 52: the input is parsed with strict_json before the model.
+        (b"{", "JSONDecodeError"),
+        (b'{"rows": "secret prompt"', "JSONDecodeError"),
     ],
 )
 def test_fit_router_cli_errors_exit_2_without_traceback(

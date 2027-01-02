@@ -4,7 +4,7 @@ import sys
 from datetime import UTC, datetime, timedelta
 from fractions import Fraction
 from pathlib import Path
-from typing import Literal, Self
+from typing import Annotated, Literal, Self
 
 from pydantic import (
     AwareDatetime,
@@ -12,9 +12,18 @@ from pydantic import (
     model_validator,
 )
 
+from certiroute import strict_json
 from certiroute.calibration.crc import certified_lambda
 from certiroute.calibration.losses import regret
-from certiroute.config import ConfigModel, GatewayConfig, MetricConfig, ScopeConfig
+from certiroute.config import (
+    ConfigModel,
+    ExactInteger,
+    GatewayConfig,
+    IntegerNotBool,
+    MetricConfig,
+    NumberNotBool,
+    ScopeConfig,
+)
 from certiroute.provenance import content_hash as content_hash
 from certiroute.provenance import implementation_digest, overlaps, prompt_signature
 from certiroute.provenance import model_identity as model_identity
@@ -41,8 +50,9 @@ def router_identity(config: GatewayConfig, predictor: Predictor | None = None) -
 
 class CalibrationRow(ConfigModel):
     request: dict[str, object]
-    q_strong: float = Field(ge=0, le=1)
-    q_cheap: float = Field(ge=0, le=1)
+    # JSON numbers only: `true` or "1.0" is not a recorded quality score.
+    q_strong: NumberNotBool = Field(ge=0, le=1)
+    q_cheap: NumberNotBool = Field(ge=0, le=1)
 
 
 class DataProvenance(ConfigModel):
@@ -52,13 +62,15 @@ class DataProvenance(ConfigModel):
 
 
 class CalibrationArtifact(ConfigModel):
-    schema_version: Literal[2] = 2
+    # Strict numbers: the digest covers the validated values, so a coerced `true`,
+    # "0.5" or 120.0 would load from different bytes under the same id.
+    schema_version: Annotated[Literal[2], ExactInteger] = 2
     calibration_id: str
     method: Literal["crc"] = "crc"
     loss: Literal["clipped_regret_v1"] = "clipped_regret_v1"
-    B: float = Field(default=1.0, ge=1, le=1)
-    n: int = Field(gt=0)
-    lambda_by_epsilon: dict[str, float] = Field(min_length=1)
+    B: NumberNotBool = Field(default=1.0, ge=1, le=1)
+    n: IntegerNotBool = Field(gt=0)
+    lambda_by_epsilon: dict[str, NumberNotBool] = Field(min_length=1)
     # Feature-vector hash -> prompt hashes calibrated at regret 0, and only when
     # every calibrated row with that vector had regret 0. An unseen prompt that
     # collides with one of these vectors is outside what this artifact measured.
@@ -122,7 +134,8 @@ class CalibrationArtifact(ConfigModel):
 def load_artifact(
     path: Path, config: GatewayConfig, predictor: Predictor | None = None
 ) -> CalibrationArtifact:
-    artifact = CalibrationArtifact.model_validate_json(path.read_text(encoding="utf-8"))
+    # strict_json: a repeated key (a second "0.02" threshold) fails instead of last-wins.
+    artifact = CalibrationArtifact.model_validate(strict_json.loads(path.read_bytes()))
     artifact.validate_runtime(config, predictor)
     return artifact
 

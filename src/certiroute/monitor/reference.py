@@ -9,12 +9,19 @@ calibration requires a new reference (and therefore starts a new horizon).
 from datetime import UTC, datetime
 from math import isfinite
 from pathlib import Path
-from typing import Literal, Self
+from typing import Annotated, Literal, Self
 
 from pydantic import AwareDatetime, Field, model_validator
 
+from certiroute import strict_json
 from certiroute.calibration.artifact import CalibrationArtifact, DataProvenance, router_identity
-from certiroute.config import ConfigModel, GatewayConfig
+from certiroute.config import (
+    ConfigModel,
+    ExactInteger,
+    GatewayConfig,
+    IntegerNotBool,
+    NumberNotBool,
+)
 from certiroute.provenance import content_hash, overlaps, prompt_signature
 from certiroute.router import features as prompt_features
 from certiroute.router.predictor import Predictor, load_predictor
@@ -22,13 +29,15 @@ from certiroute.router.scope import in_calibrated_scope, with_generation_default
 
 
 class ScoreReference(ConfigModel):
-    schema_version: Literal[1] = 1
+    # Strict numbers: the digest covers validated values, so a coerced `true` or a
+    # quoted score would load from different bytes under the same id.
+    schema_version: Annotated[Literal[1], ExactInteger] = 1
     reference_id: str
     kind: Literal["router_score_reference_v1"] = "router_score_reference_v1"
     calibration_id: str = Field(min_length=1)
     router: dict[str, str]
-    n: int = Field(gt=0)
-    scores: list[float] = Field(min_length=1)
+    n: IntegerNotBool = Field(gt=0)
+    scores: list[NumberNotBool] = Field(min_length=1)
     data: DataProvenance
     created_at: AwareDatetime
 
@@ -114,7 +123,8 @@ def load_reference(
     artifact: CalibrationArtifact,
     predictor: Predictor | None = None,
 ) -> ScoreReference:
-    reference = ScoreReference.model_validate_json(path.read_text(encoding="utf-8"))
+    # strict_json: a repeated key (a second "scores") fails instead of last-wins.
+    reference = ScoreReference.model_validate(strict_json.loads(path.read_bytes()))
     reference.validate_runtime(config, artifact, predictor)
     return reference
 

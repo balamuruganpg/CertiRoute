@@ -121,6 +121,18 @@ NumberNotBool = Annotated[float, BeforeValidator(_reject_boolean), Strict()]
 IntegerNotBool = Annotated[int, BeforeValidator(_reject_boolean), Strict()]
 
 
+def _require_integer(value: object) -> object:
+    # An integer Literal also matches 2.0 or True, and Strict() cannot be applied to
+    # a Literal. A content-addressed artifact would then load from a second byte form.
+    if type(value) is not int:
+        raise ValueError("Expected a JSON integer.")
+    return value
+
+
+# For integer Literal fields such as schema versions: Annotated[Literal[2], ExactInteger].
+ExactInteger = BeforeValidator(_require_integer)
+
+
 class ProviderConfig(ConfigModel):
     base_url: HttpUrl
     model: str = Field(min_length=1)

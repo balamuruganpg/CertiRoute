@@ -11,6 +11,7 @@ from pathlib import Path
 
 from pydantic import AwareDatetime, Field
 
+from certiroute import strict_json
 from certiroute.calibration.artifact import DataProvenance, load_artifact
 from certiroute.config import ConfigModel, load_config
 from certiroute.monitor.drift import can_alert, shift_threshold
@@ -35,7 +36,8 @@ def main() -> None:
         predictor = load_predictor(config)
         artifact = load_artifact(config.calibration.artifact, config, predictor)
         raw = args.input.read_bytes()
-        prompts = ReferencePrompts.model_validate_json(raw)
+        # strict_json: a repeated "requests" array fails instead of last-wins.
+        prompts = ReferencePrompts.model_validate(strict_json.loads(raw))
         provenance = DataProvenance(
             sources=prompts.sources,
             sha256=hashlib.sha256(raw).hexdigest(),

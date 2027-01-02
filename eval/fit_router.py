@@ -5,6 +5,7 @@ import hashlib
 import math
 from pathlib import Path
 
+from certiroute import strict_json
 from certiroute.calibration.artifact import CalibrationRow
 from certiroute.config import GatewayConfig, load_config
 from certiroute.provenance import content_hash, model_identity, overlaps, prompt_signature
@@ -113,7 +114,7 @@ def main() -> None:
     try:
         config = load_config(args.config)
         raw = args.input.read_bytes()
-        dataset = PairedDataset.model_validate_json(raw)
+        dataset = PairedDataset.model_validate(strict_json.loads(raw))
         if (
             dataset.models != model_identity(config)
             or dataset.quality_metric != config.quality_metric
