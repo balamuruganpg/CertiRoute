@@ -868,6 +868,22 @@ def _parse_journal_int(text: str) -> int | None:
         return None
 
 
+class DuplicateKeyError(ValueError):
+    """A JSON object repeats a key, so readers disagree on which value counts."""
+
+
+def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """`object_pairs_hook` that rejects repeated keys, which `json` resolves last-wins.
+
+    Only repeats fail: these files come from `json.dumps` and may carry
+    provider usage with any other JSON value, which must still load.
+    """
+    value = dict(pairs)
+    if len(value) != len(pairs):
+        raise DuplicateKeyError("Duplicate object key")
+    return value
+
+
 _UNREADABLE = object()
 
 
@@ -875,6 +891,8 @@ def _journal_value(line: bytes) -> object:
     """The JSON value on one journal line, or `_UNREADABLE`.
 
     A leading UTF-8 BOM is an editor's encoding marker, not part of the record.
+    A repeated key raises: the writer never repeats one, so the line is corrupt
+    rather than torn, and its charge would depend on the parser.
     """
     try:
         text = line.removeprefix(BOM_UTF8).decode("utf-8")
@@ -883,9 +901,18 @@ def _journal_value(line: bytes) -> object:
     if not text.strip():
         return _UNREADABLE
     try:
-        return json.loads(text, parse_int=_parse_journal_int, parse_float=JSONFloat)
+        return json.loads(
+            text,
+            parse_int=_parse_journal_int,
+            parse_float=JSONFloat,
+            object_pairs_hook=unique_object,
+        )
     except json.JSONDecodeError:
         return _UNREADABLE
+    except DuplicateKeyError:
+        raise ValueError(
+            "Journal line repeats an object key; its charge would depend on the parser"
+        ) from None
 
 
 def _is_torn_tail(lines: list[bytes]) -> bool:
@@ -1001,6 +1028,7 @@ class Budget:
     settle can be replaced by a later actual settlement from the process that
     still held the id. On replay, skip objects with missing or invalid
     event kinds, ids, or amounts, and settlements without a prior reserve.
+    A line that repeats a key fails the replay instead of keeping its last value.
     The command takes a process lock. One study on a single event loop owns
     the ledger, including any overlapping requests. Reserve, settle, journal
     appends and totals also hold a thread lock, so threads that share one

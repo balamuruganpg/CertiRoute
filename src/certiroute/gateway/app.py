@@ -20,7 +20,7 @@ from starlette.background import BackgroundTask
 
 from certiroute.calibration.artifact import CalibrationArtifact, load_artifact
 from certiroute.config import INSECURE_LOCAL_API_KEY, Settings, load_config
-from certiroute.gateway.schemas import ChatRequest
+from certiroute.gateway.schemas import ChatRequest, StrictJSONRoute
 from certiroute.monitor.online import ScoreMonitor
 from certiroute.monitor.reference import load_reference
 from certiroute.providers.base import ProviderError, ProviderStream
@@ -156,6 +156,7 @@ def create_app(
         providers.clear()
 
     application = FastAPI(title="CertiRoute", version="0.0.2", lifespan=lifespan)
+    application.router.route_class = StrictJSONRoute
 
     def authenticated(
         credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],

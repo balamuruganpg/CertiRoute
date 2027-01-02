@@ -38,7 +38,14 @@ from certiroute.router.predictor import save_weights
 from eval.decimal_amounts import DecimalAmount, JSONFloat, exceeds_cap
 from eval.fit_router import fit_router
 from eval.fixtures import last_integer
-from eval.live import Budget, MeteredTransport, charge_is_accounted, sum_call_costs, summarize_calls
+from eval.live import (
+    Budget,
+    MeteredTransport,
+    charge_is_accounted,
+    sum_call_costs,
+    summarize_calls,
+    unique_object,
+)
 from eval.live_recovery import ResumeError, acquire_with_retry, load_checkpoint
 from eval.multibench import load_task
 from eval.offline import code_provenance, write_json
@@ -532,6 +539,18 @@ def _projection_fits(projected: float, charged: float | Budget, limit: float) ->
     )
 
 
+def load_pilot_report(path: Path) -> dict[str, Any]:
+    """Read the pilot gate, failing on a repeated key.
+
+    `json` keeps the last value, so `"eligible_for_full_study": false,
+    "eligible_for_full_study": true` would otherwise pass the gate.
+    """
+    report = json.loads(path.read_bytes(), object_pairs_hook=unique_object)
+    if not isinstance(report, dict):
+        raise ValueError("Pilot report must be a JSON object")
+    return report
+
+
 def validate_pilot_report(
     report: dict[str, Any], spec: dict[str, Any], charged: float | Budget
 ) -> None:
@@ -659,7 +678,10 @@ def main() -> None:
             run_limit=spec["pilot_budget_usd"] if args.mode == "pilot" else None,
         )
         if args.mode == "full":
-            report = json.loads(args.pilot_report.read_bytes())
+            try:
+                report = load_pilot_report(args.pilot_report)
+            except ValueError as exc:
+                parser.error(f"Invalid pilot report: {exc}")
             if report.get("journal") != str(args.journal.resolve()):
                 parser.error("Preserve the pilot's budget journal for full execution")
             try:

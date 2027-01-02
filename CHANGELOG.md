@@ -1,5 +1,46 @@
 # Changelog
 
+## Round 54
+
+- Budget journal replay rejects a line that repeats a key. `json.loads` kept the
+  last value: a settle with `"usd": 0.40, "usd": 0.10` charged $0.10, a reserve
+  with `"usd": 0.50, "usd": 0.10` halted the budget on an honest $0.40 settle,
+  and a repeated `id` moved a charge to another reservation. Opening such a
+  journal now raises `ValueError` and leaves the file unchanged. A complete line
+  is never quarantined as a torn append. Other skip rules (invalid amounts,
+  settlements without a reserve) are unchanged.
+- Resume (`load_checkpoint`) rejects repeated keys in `responses.jsonl`,
+  `splits.json` and `results.json`. A saved `"phase": "test", "phase":
+  "acquisition"` row was reused as acquisition, and `"ok": false, "ok": true`
+  became a reusable success. Saved `ok` and `cost_known` must be JSON booleans
+  (`"false"`, `1` and `"true"` were truthy successes), and a reused success
+  needs the integer status 200 (`200.0` passed).
+- The full study reads `--pilot-report` without repeated keys, so
+  `"eligible_for_full_study": false, "eligible_for_full_study": true` no longer
+  starts the paid run. A malformed or non-object pilot report exits 2 with
+  `Invalid pilot report` instead of a traceback.
+
+## Round 53
+
+- The gateway parses the chat request body with `strict_json`. A repeated key
+  kept its last value: `"model": "certiroute/auto", "model": "certiroute/cheap"`
+  took the explicit cheap bypass, a second `"stream"` switched the upstream
+  request to SSE, and a second `content` in a message routed on the last text
+  while a first-key reader saw the first. These bodies now get 422
+  `json_invalid` ("Duplicate object key").
+- `NaN`, `Infinity`, an overflowing exponent such as `1e999`, and a lone
+  surrogate (`"\uD800"`, or its raw UTF-8 bytes) anywhere in the body used to
+  parse and then fail upstream encoding with HTTP 500. The escapes now get 422
+  `json_invalid`, and raw surrogate bytes get the same 400 as any other invalid
+  UTF-8 body. UTF-8 with a byte order mark, UTF-16 and UTF-32 bodies still
+  parse, as they did with `json.loads`.
+- `stream` must be a JSON boolean. `"yes"`, `"on"`, `1` and `1.0` were read as
+  true and forwarded as `stream: true`; `"false"` and `0` as false. They now get
+  422 `bool_type`.
+- Body parsing runs before the handler's bearer check, so an unauthenticated
+  body with a repeated key now gets 422, as truncated JSON already did. Valid
+  bodies without a valid bearer still get 401.
+
 ## Round 52
 
 - The gateway's learned router weights, calibration artifact and monitor score

@@ -4,10 +4,11 @@ import asyncio
 import json
 import math
 from collections.abc import Awaitable, Callable
+from functools import partial
 from pathlib import Path
 from typing import Any
 
-from eval.live import Budget, sum_call_costs
+from eval.live import Budget, DuplicateKeyError, sum_call_costs, unique_object
 
 
 class ResumeError(ValueError):
@@ -43,17 +44,20 @@ def load_checkpoint(out: Path, splits: dict[str, Any], budget: Budget) -> list[d
 
     Failed attempts do not advance the prefix. Reuse depends on transport success,
     never answer quality. No test observations may have been collected yet.
+    A repeated key fails, because `json` keeps its last value: a saved
+    `"ok": false, "ok": true` must not become a reusable success.
     """
+    load = partial(json.loads, object_pairs_hook=unique_object)
     try:
         if (out / "router.json").exists() or (out / "calibration.json").exists():
             raise ResumeError("Resume is limited to acquisition before artifacts or test execution")
-        if json.loads((out / "splits.json").read_bytes()) != splits:
+        if load((out / "splits.json").read_bytes()) != splits:
             raise ResumeError("Resume requires identical data, splits, models and study config")
         if (out / "results.json").exists():
-            if json.loads((out / "results.json").read_bytes()).get("status") != "incomplete":
+            if load((out / "results.json").read_bytes()).get("status") != "incomplete":
                 raise ResumeError("Cannot resume a completed study")
         path = out / "responses.jsonl"
-        observations = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+        observations = [load(line) for line in path.read_text(encoding="utf-8").splitlines()]
         expected = [
             (identifier, tier + "-only")
             for identifier in splits["train"] + splits["calibration"]
@@ -69,7 +73,13 @@ def load_checkpoint(out: Path, splits: dict[str, Any], budget: Budget) -> list[d
                 raise ResumeError(
                     "Resume supports acquisition prefixes only; test data cannot be reused"
                 )
-            if not isinstance(item["output"], str) or not item["attempts"]:
+            if (
+                not isinstance(item["output"], str)
+                or not item["attempts"]
+                # The study writes JSON booleans. A truthy "false" or 1 is not a success.
+                or type(item["ok"]) is not bool
+                or type(item["cost_known"]) is not bool
+            ):
                 raise ResumeError("Invalid saved acquisition response")
             for attempt in item["attempts"]:
                 ident = attempt["id"]
@@ -92,11 +102,11 @@ def load_checkpoint(out: Path, splits: dict[str, Any], budget: Budget) -> list[d
             ):
                 raise ResumeError("Saved response costs are inconsistent")
             if item["ok"] and item["cost_known"]:
-                if item["status"] != 200:
+                if type(item["status"]) is not int or item["status"] != 200:
                     raise ResumeError("Invalid successful acquisition status")
                 cursor += 1
         return observations
-    except (OSError, KeyError, TypeError, json.JSONDecodeError) as exc:
+    except (OSError, KeyError, TypeError, json.JSONDecodeError, DuplicateKeyError) as exc:
         raise ResumeError(
             "Missing or malformed acquisition checkpoint; original files preserved"
         ) from exc
